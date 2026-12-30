@@ -1,5 +1,6 @@
 import type { RecordingMode, VideoSource } from '@huilu/core'
 import type { VideoQuality } from './quality'
+import type { ResilientAudio } from './resilient-audio'
 
 export type RecorderWarning =
   /** 麦克风打开了但拿不到（未授权 / 设备被占用 / 已拔出），录制继续但不含麦克风 */
@@ -21,6 +22,7 @@ export interface CaptureRequest {
   /** 选源之前的用户意图，区分主动关闭与浏览器未授权音频 */
   sourceAudioRequested?: boolean
   quality: VideoQuality
+  match?: { video?: { width: number; height: number; fps?: number }; sampleRate?: number }
   microphone: { enabled: boolean; deviceId?: string }
 }
 
@@ -42,8 +44,16 @@ export interface CapturedMedia {
    * total 是开始以来取过的峰值总数，界面据此算出两次查询之间新增了哪几个
    */
   audioPeaks?(): { peaks: number[]; total: number }
+  inputLevels?: ResilientAudio['levels']
+  missingInputs?: ResilientAudio['missing']
+  inputStatus?: ResilientAudio['inputStatus']
+  inputSilence?: ResilientAudio['silence']
   warnings: RecorderWarning[]
-  /** 来源结束（标签页关闭、用户点了「停止共享」）时回调 */
+  /** 在启动录制器前等待采集时钟和画面就绪，等待时间不计入录制时长。 */
+  ready?(): Promise<void>
+  /** 固定画布在录制器启动后立即送出当前画面，不等来源变化或下一次心跳。 */
+  requestVideoFrame?(): void
+  /** 采集端判定整场录制应收尾时回调。桌面端仍在录音时，单独结束画面轨道不会触发它。 */
   onEnded(callback: () => void): void
   stop(): void
 }

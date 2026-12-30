@@ -113,11 +113,13 @@
     "goSettings": "去设置",
     "queued": "排队等待处理…",
     "step": {
+      "merge": "正在接上刚才录的内容…",
       "transcribe": "正在转写…",
       "summarize": "正在生成纪要…",
       "write": "正在写入数据文件夹…"
     },
     "stepName": {
+      "merge": "合并录制",
       "transcribe": "转写",
       "summarize": "生成纪要",
       "write": "写入数据文件夹"
@@ -491,5 +493,179 @@
     "titleSaved": "会议标题已保存。",
     "archived": "会议已归档，可在「已归档」中恢复。",
     "restored": "会议已恢复。"
+  },
+  "desktop": {
+    "continuation": {
+      "audio": "继续录音",
+      "video": "继续录制",
+      "recording": "续录 · {{title}}",
+      "title": "{{title}}（续录）",
+      "marker": "续录",
+      "busy": "正在录制，结束后才能续录",
+      "merging": "正在接上刚才录的内容",
+      "unavailable": "无法读取原录音或画面，请检查原文件后再续录"
+    },
+    "preferences": {
+      "recording": "录制",
+      "shortcut": "开始或结束录制",
+      "shortcutEmpty": "设置快捷键",
+      "shortcutPrompt": "按下组合键",
+      "shortcutInvalid": "请同时按下修饰键和一个普通按键",
+      "shortcutUnavailable": "快捷键可能已被其他软件占用，请换一个组合",
+      "clear": "清除",
+      "frameRate": "帧率",
+      "fps": "{{value}} 帧/秒",
+      "meetingLanguage": "会议语言",
+      "launchAtLogin": "登录时启动",
+      "deviceUnavailable": "所选麦克风不可用",
+      "deviceFailed": "无法获取麦克风列表，请检查设备和权限",
+      "saveFailed": "设置保存失败，请重试",
+      "folderHint": "选择与会录扩展相同的数据文件夹，就能看到原来的记录。"
+    },
+    "permissions": {
+      "title": "权限",
+      "microphone": "麦克风",
+      "systemAudio": "系统声音",
+      "screen": "屏幕录制",
+      "status": {
+        "not-determined": "未申请",
+        "granted": "已授权",
+        "denied": "已拒绝",
+        "restricted": "受限",
+        "unknown": "待检查"
+      },
+      "request": "申请权限",
+      "checkAudio": "检测系统声音",
+      "open": "打开系统设置",
+      "refresh": "刷新权限",
+      "failed": "无法更新权限，请检查系统设置后重试"
+    },
+    "start": "开始录制",
+    "history": "全部记录",
+    "close": "关闭",
+    "empty": "录下第一场会议，结束后在这里查看纪要。",
+    "shortcutHint": "按 {{shortcut}} 开始或结束录制",
+    "entryTime": "{{date}} · {{duration}}",
+    "processing": "正在处理",
+    "needsAttention": "需要处理",
+    "menu": {
+      "start": "开始录制 · {{source}}",
+      "startShortcut": "开始录制 · {{source}}    {{shortcut}}",
+      "choose": "选择录制内容…",
+      "open": "打开会录",
+      "settings": "设置…",
+      "quit": "退出",
+      "showBar": "显示悬浮条",
+      "elapsed": "已录 {{time}}"
+    },
+    "quit": {
+      "title": "正在录制，要结束并退出吗？",
+      "detail": "会先保存这次录制，下次打开会录时继续生成纪要。",
+      "confirm": "结束并退出"
+    },
+    "notice": {
+      "detached": "没能接到原来的记录，已另存为一条新记录",
+      "ready": "纪要已生成",
+      "transcript": "逐字稿已生成",
+      "failed": "纪要生成失败",
+      "readyTitle": "纪要已生成 · {{title}}",
+      "transcriptTitle": "逐字稿已生成 · {{title}}",
+      "failedTitle": "纪要生成失败 · {{title}}",
+      "autoStopped": "30 分钟没有声音，已自动结束并保存",
+      "saved": "录制已保存",
+      "processing": "已保存，正在处理"
+    },
+    "source": {
+      "title": "选择录制内容",
+      "audio": "仅声音",
+      "screen": "屏幕",
+      "window": "窗口",
+      "switch": "更换画面",
+      "refresh": "刷新来源",
+      "loading": "正在获取屏幕和窗口…",
+      "empty": "没有可录制的窗口",
+      "gone": "上次录的窗口已关闭，请重新选择",
+      "permission": "请在系统设置中允许会录录制屏幕和窗口。",
+      "loadFailed": "无法获取屏幕和窗口，请刷新重试",
+      "noAudio": "请开启系统声音或麦克风"
+    },
+    "recording": {
+      "recording": "正在录制",
+      "starting": "正在准备",
+      "stopping": "正在保存",
+      "paused": "已暂停",
+      "pause": "暂停录制",
+      "resume": "继续录制",
+      "stop": "结束录制",
+      "confirm": "再点一次结束",
+      "keep": "继续录制",
+      "background": "切到其他窗口或关掉这个窗口，录制都会继续",
+      "off": "已关闭",
+      "reconnecting": "正在重连",
+      "systemLost": "系统声音断开，正在重连",
+      "micLost": "麦克风断开，正在重连",
+      "micPermissionPrompt": "请在系统弹窗中允许使用麦克风",
+      "micPending": "正在等待麦克风，系统声音仍在录",
+      "micDenied": "没有麦克风权限，只在录系统声音",
+      "micDeniedShort": "麦克风未授权",
+      "sourceLost": "录制的窗口已关闭或最小化，声音仍在录",
+      "screenLost": "画面已停止，声音仍在录",
+      "videoLost": "录制的窗口已关闭或最小化",
+      "micSilent": "麦克风没有声音",
+      "silent": "没有检测到声音",
+      "silentPrompt": "已经 10 分钟没有声音，还要继续录吗？",
+      "videoOnly": "只录画面，无法转写"
+    },
+    "bar": {
+      "expand": "展开会录",
+      "hide": "隐藏悬浮条"
+    },
+    "error": {
+      "systemAudio": "无法录制系统声音，录制未开始。请检查系统权限和声音输出设备。",
+      "micOnly": "这次只录麦克风",
+      "micTimeout": "等待麦克风超时，录制未开始。请检查麦克风权限和设备连接后重试。",
+      "micPermission": "没有麦克风权限，录制未开始。",
+      "screen": "无法录制屏幕，请在系统设置中允许会录录制屏幕。",
+      "interrupted": "录制意外中断，正在恢复已保存的内容。",
+      "capture": "无法录制这个画面，请重新选择。",
+      "noData": "没有录到可保存的内容",
+      "partial": "录制未正常结束，请检查已保存的内容。",
+      "access": "无法访问录制设备，请检查权限和设备连接。",
+      "unavailable": "无法完成操作，请重试"
+    },
+    "shell": {
+      "nav": {
+        "history": "全部记录"
+      },
+      "history": {
+        "unfinishedHint": "录制意外中断，重新打开会录可尝试恢复。"
+      },
+      "processing": {
+        "waitingFolder": "结果已保存在本机，选择数据文件夹后会自动写入。",
+        "error": {
+          "audioInspectionFailed": "无法检查录音，已停止转写。请检查录音能否播放。",
+          "silentAudio": "这次录制没有声音，原文件已保留。请检查系统声音和麦克风。"
+        }
+      },
+      "settings": {
+        "folder": {
+          "pathNote": "这里仅显示文件夹名称。"
+        }
+      },
+      "readiness": {
+        "folderNote": "未授权时，录制仍保存在本机。"
+      },
+      "providers": {
+        "field": {
+          "clientHeadersHint": "仅对 GLM Coding Plan 请求使用 Claude Code CLI 请求头。这是实验功能，智谱未承诺支持。"
+        },
+        "preset": {
+          "ollamaHint": "请先启动本机 Ollama 服务，并允许会录访问。"
+        }
+      },
+      "result": {
+        "aacUnavailable": "这台设备不支持 M4A 编码，请下载原格式音频。"
+      }
+    }
   }
 }

@@ -10,6 +10,8 @@
   },
   "scripts": {
     "dev": "turbo run dev --filter=@huilu/extension",
+    "dev:desktop": "pnpm --filter @huilu/desktop dev",
+    "package:desktop": "pnpm --filter @huilu/desktop package",
     "build": "turbo run build",
     "zip": "turbo run zip --filter=@huilu/extension",
     "typecheck": "turbo run typecheck",

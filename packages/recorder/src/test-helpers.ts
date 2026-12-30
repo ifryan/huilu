@@ -8,6 +8,7 @@ import type {
   RecorderOptions,
   RecorderWarning,
 } from './media'
+import type { ChunkWrite } from './store'
 
 type WriteFault = 'throw' | 'empty' | undefined
 
@@ -24,14 +25,26 @@ class MemoryFileHandle {
   ) {}
 
   async createWritable() {
-    const parts: (Blob | string)[] = []
+    let content = new Blob()
     return {
-      write: async (data: Blob | string) => void parts.push(data),
+      write: async (data: Blob | string | ChunkWrite) => {
+        if (typeof data === 'string' || data instanceof Blob) {
+          content = new Blob([content, data])
+        } else {
+          content = new Blob([
+            content.slice(0, data.position),
+            new Uint8Array(Math.max(0, data.position - content.size)),
+            data.data,
+            content.slice(data.position + data.data.length),
+          ])
+        }
+      },
+      abort: async () => {},
       close: async () => {
         const fault = this.fs.faultFor(this.name)
         if (fault === 'throw') throw new DOMException('disk failure', 'InvalidStateError')
         // 'empty' 模拟 ADR 0004 中的事故：写入不报错，但文件是 0 字节
-        this.file.data = fault === 'empty' ? new Blob([]) : new Blob(parts)
+        this.file.data = fault === 'empty' ? new Blob([]) : content
       },
     }
   }

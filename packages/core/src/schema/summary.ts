@@ -19,6 +19,7 @@ export const ActionItem = z.object({
 
 /** 纪要（导读）结构；大模型按此 schema 输出结构化结果，同时渲染为 summary.md */
 export const Summary = z.object({
+  title: z.string().optional(),
   keywords: z.array(z.string()),
   overview: z.string(),
   chapters: z.array(Chapter),

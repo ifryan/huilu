@@ -18,8 +18,10 @@ import {
   videoBitrate,
 } from './quality'
 import type { RecordingDirSink, RecordingSink } from './store'
+import type { AudioInputStatus, ResilientAudio } from './resilient-audio'
 
 export interface RecordingOptions extends CaptureRequest {
+  continues?: RecordingManifest['continues']
   id: string
   title: string
   /** 音视频语言：zh / en / zh-en / auto */
@@ -43,11 +45,16 @@ export interface SessionStatus {
   audioLevel?: number
   /** 录制中实际混音最近的峰值与累计个数，用来画波形；暂停、收尾和结束时为空 */
   audioPeaks?: { peaks: number[]; total: number }
+  inputLevels?: ReturnType<ResilientAudio['levels']>
+  missingInputs?: ReturnType<ResilientAudio['missing']>
+  microphoneState?: AudioInputStatus['state']
+  inputSilence?: ReturnType<ResilientAudio['silence']>
   warnings: RecorderWarning[]
   error?: string
 }
 
 export interface FinishedRecording {
+  continues?: RecordingManifest['continues']
   id: string
   title: string
   mode: RecordingMode
@@ -212,11 +219,19 @@ export class RecordingSession {
         throw new Error('Audio capture returned no transcript audio track')
       }
 
-      this.#startedAt = this.#now()
+      if (!this.#media.ready) this.#startedAt = this.#now()
       // manifest 先落盘再开始录：之后任何时刻崩溃都能在「恢复未完成的录制」里看到它
       await this.#persistManifest()
+      if (this.#media.ready) {
+        await this.#media.ready()
+        this.#startedAt = this.#now()
+      }
       for (const w of this.#writers) w.recorder.start(TIMESLICE_MS)
+      // MediaRecorder 以启动后收到的首帧为视频零点，静止画面等到心跳会晚近一秒。
+      this.#media.requestVideoFrame?.()
       this.state = 'recording'
+      // 预热前写的恢复记录还没有实际开录时间。启动后立即校准，避免在就绪和开录之间等待磁盘。
+      if (this.#media.ready) void this.#persistManifest().catch((e) => this.#fail(e))
       // 启动期间来源已结束：按「来源结束」正常收尾（没有数据时会作为空录制丢弃），不留下一直录静音的会话
       if (this.#sourceEndedWhileStarting) void this.stop('source-ended').catch(() => {})
       return this.status()
@@ -347,6 +362,7 @@ export class RecordingSession {
     }
 
     const result: FinishedRecording = {
+      continues: manifest.continues,
       id: this.options.id,
       title: this.options.title,
       mode: this.options.mode,
@@ -393,12 +409,16 @@ export class RecordingSession {
     const o = this.options
     return {
       version: 1,
+      continues: o.continues,
       id: o.id,
       title: o.title,
       mode: o.mode,
       videoSource: o.source,
       language: o.language,
-      microphone: o.microphone.enabled && !this.#warnings.includes('mic-unavailable'),
+      microphone:
+        o.microphone.enabled &&
+        (this.#media?.inputStatus?.('microphone')?.connectedOnce ??
+          !this.#warnings.includes('mic-unavailable')),
       quality: o.mode === 'video' ? o.quality : undefined,
       video: this.#videoSettings,
       // 收尾时由 #doStop 显式改为 stopped / failed：只有 meeting.json 写好之后才能标记为 stopped
@@ -438,6 +458,11 @@ export class RecordingSession {
 
   status(): SessionStatus {
     const o = this.options
+    const live = this.state === 'recording' ? this.#media : undefined
+    const microphoneState = live?.inputStatus?.('microphone')?.state
+    const warnings = [...this.#warnings]
+    if (microphoneState === 'denied' || microphoneState === 'disconnected')
+      warnings.push('mic-unavailable')
     return {
       id: o.id,
       state: this.state,
@@ -447,9 +472,13 @@ export class RecordingSession {
       startedAt: this.#startedAt,
       elapsedMs: this.#elapsedMs(),
       bytes: this.#bytes(),
-      audioLevel: this.state === 'recording' ? (this.#media?.audioLevel?.() ?? 0) : 0,
-      audioPeaks: this.state === 'recording' ? this.#media?.audioPeaks?.() : undefined,
-      warnings: [...this.#warnings],
+      audioLevel: live?.audioLevel?.() ?? 0,
+      audioPeaks: live?.audioPeaks?.(),
+      inputLevels: live?.inputLevels?.(),
+      missingInputs: live?.missingInputs?.(),
+      microphoneState,
+      inputSilence: live?.inputSilence?.(),
+      warnings,
       error: this.#error,
     }
   }

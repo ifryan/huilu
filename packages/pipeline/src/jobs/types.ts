@@ -9,7 +9,7 @@
  */
 export type JobState = 'queued' | 'running' | 'waitingFolder' | 'failed' | 'done'
 
-export const PIPELINE_STEPS = ['transcribe', 'summarize', 'write'] as const
+export const PIPELINE_STEPS = ['merge', 'transcribe', 'summarize', 'write'] as const
 export type StepId = (typeof PIPELINE_STEPS)[number]
 
 /**
@@ -52,6 +52,9 @@ export type SummarySkipReason = (typeof SUMMARY_SKIP_REASONS)[number]
 
 export interface ProcessingJob {
   meetingId: string
+  /** 接不上时还原原任务。partId 在切换 manifest 前记下，重启时据此补写已切换的媒体。 */
+  merge?: { previous?: ProcessingJob; partId?: string; merged?: boolean }
+  append?: { fromMs: number; transcribed?: boolean }
   state: JobState
   /** 当前 / 最近执行的步骤 */
   step?: StepId

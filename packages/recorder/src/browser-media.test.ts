@@ -1,6 +1,7 @@
 // Node 中用可检查连接关系的 Web Audio / MediaStream 替身，不启动浏览器或设备。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MIC_WAIT_MS, browserMediaBackend, mixCapturedStream } from './browser-media'
+import type { AudioInputStatus } from './resilient-audio'
 import { RecordingSession, type RecordingOptions } from './session'
 import { RecordingStore } from './store'
 import { FakeMedia, MemoryFs } from './test-helpers'
@@ -85,6 +86,120 @@ beforeEach(() => {
   vi.stubGlobal('AudioContext', Context)
 })
 afterEach(() => vi.unstubAllGlobals())
+
+describe('extension video routing', () => {
+  class Generator extends Track {
+    constructor() {
+      super('video')
+    }
+    writable = new WritableStream()
+  }
+  const opened = vi.fn()
+  beforeEach(() => {
+    opened.mockClear()
+    vi.stubGlobal(
+      'MediaStreamTrackProcessor',
+      class {
+        readable = new ReadableStream({
+          start(controller) {
+            opened()
+            controller.enqueue({
+              timestamp: 0,
+              displayWidth: 1600,
+              displayHeight: 1600,
+              close() {},
+            })
+          },
+        })
+      },
+    )
+    vi.stubGlobal('MediaStreamTrackGenerator', Generator)
+    vi.stubGlobal(
+      'VideoFrame',
+      class {
+        close() {}
+      },
+    )
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        constructor(
+          readonly width: number,
+          readonly height: number,
+        ) {}
+        getContext() {
+          return { fillRect() {}, drawImage() {} }
+        }
+      },
+    )
+  })
+
+  it('records the stable canvas, observes the original track and stops both', async () => {
+    const original = source.getVideoTracks()[0]!
+    original.getSettings = () => ({ width: 1600, height: 1600, frameRate: 15 })
+    const capture = await browserMediaBackend.capture({ ...request, source: 'window' })
+    expect(capture.videoTrack).toBeInstanceOf(Generator)
+    expect(capture.videoSettings).toEqual({ width: 720, height: 720, fps: 15 })
+    const ended = vi.fn()
+    capture.onEnded(ended)
+    original.addEventListener.mock.calls[0]![1]()
+    expect(ended).toHaveBeenCalledOnce()
+    capture.stop()
+    expect(original.stop).toHaveBeenCalledOnce()
+    expect(capture.videoTrack?.stop).toHaveBeenCalledOnce()
+  })
+
+  it('sends the current canvas synchronously after both recorders start', async () => {
+    const events: string[] = []
+    vi.stubGlobal(
+      'VideoFrame',
+      class {
+        constructor() {
+          events.push('frame')
+        }
+        close() {}
+      },
+    )
+    const media = new FakeMedia()
+    media.capture = browserMediaBackend.capture
+    const create = media.createRecorder.bind(media)
+    media.createRecorder = (tracks, options) => {
+      const recorder = create(tracks, options)
+      const start = recorder.start.bind(recorder)
+      recorder.start = (timeslice) => {
+        start(timeslice)
+        events.push(tracks[0]!.kind)
+        queueMicrotask(() => events.push('tick'))
+      }
+      return recorder
+    }
+    const session = new RecordingSession(request, {
+      media,
+      store: new RecordingStore(new MemoryFs().provider),
+    })
+    await session.start()
+    await session.stop()
+    expect(events).toEqual(['frame', 'video', 'audio', 'frame', 'tick', 'tick'])
+  })
+
+  it.each(['audio', 'ended', 'MediaStreamTrackProcessor', 'MediaStreamTrackGenerator'])(
+    'keeps the unwrapped source for %s',
+    async (reason) => {
+      const original = source.getVideoTracks()[0]!
+      if (reason === 'ended') original.stop()
+      if (reason.startsWith('Media')) vi.stubGlobal(reason, undefined)
+      const capture = await browserMediaBackend.capture({
+        ...request,
+        source: 'window',
+        mode: reason === 'audio' ? 'audio' : 'video',
+      })
+      expect(capture.videoTrack).toBe(original)
+      expect(capture.requestVideoFrame).toBeUndefined()
+      expect(opened).not.toHaveBeenCalled()
+      capture.stop()
+    },
+  )
+})
 
 describe('actual audio routing', () => {
   it.each(['tab', 'window', 'screen'] as const)(
@@ -243,6 +358,59 @@ it('session levels follow recording / pause / resume / stop, with no persisted s
   expect(session.status().audioLevel).toBe(0)
   await stopping
   expect(session.status().audioLevel).toBe(0)
+})
+
+it('only samples desktop inputs while recording and keeps diagnostics out of the manifest', async () => {
+  const media = new FakeMedia()
+  const original = media.capture.bind(media)
+  const inputLevels = vi.fn(() => ({ system: 0.4, microphone: 0 }))
+  const missingInputs = vi.fn((): 'microphone'[] => ['microphone'])
+  const inputStatus = vi.fn((): AudioInputStatus => ({ state: 'denied', connectedOnce: false }))
+  const inputSilence = vi.fn(() => ({ microphone: { ms: 2300, digital: true } }))
+  media.capture = async (req) => ({
+    ...(await original(req)),
+    inputLevels,
+    missingInputs,
+    inputStatus,
+    inputSilence,
+  })
+  const fs = new MemoryFs()
+  const session = new RecordingSession(request, { media, store: new RecordingStore(fs.provider) })
+  const empty = {
+    inputLevels: undefined,
+    missingInputs: undefined,
+    microphoneState: undefined,
+    inputSilence: undefined,
+  }
+  expect(session.status()).toMatchObject(empty)
+  expect(await session.start()).toMatchObject({
+    inputLevels: { system: 0.4, microphone: 0 },
+    missingInputs: ['microphone'],
+    microphoneState: 'denied',
+    warnings: ['mic-unavailable'],
+    inputSilence: { microphone: { ms: 2300, digital: true } },
+  })
+  const initialManifest = JSON.parse((await fs.root.read('recordings/test/manifest.json'))!)
+  expect(initialManifest.microphone).toBe(false)
+  expect(session.pause()).toMatchObject(empty)
+  inputLevels.mockReturnValue({ system: 1, microphone: 0.5 })
+  missingInputs.mockReturnValue([])
+  inputStatus.mockReturnValue({ state: 'live', connectedOnce: true })
+  expect(session.resume()).toMatchObject({
+    inputLevels: { system: 1, microphone: 0.5 },
+    missingInputs: [],
+    microphoneState: 'live',
+    warnings: [],
+  })
+  const stopping = session.stop()
+  expect(session.status()).toMatchObject(empty)
+  await stopping
+  expect(session.status()).toMatchObject(empty)
+  const manifest = JSON.parse((await fs.root.read('recordings/test/manifest.json'))!)
+  expect(manifest.microphone).toBe(true)
+  for (const key of Object.keys(empty)) expect(manifest).not.toHaveProperty(key)
+  for (const read of [inputLevels, missingInputs, inputSilence])
+    expect(read).toHaveBeenCalledTimes(2)
 })
 
 it('uses a pre-authorized desktop tab without recapturing or replaying source audio', async () => {

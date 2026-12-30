@@ -7,7 +7,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./jobs": "./src/jobs/index.ts",
-    "./mediabunny": "./src/split-mediabunny.ts"
+    "./mediabunny": "./src/split-mediabunny.ts",
+    "./join-mediabunny": "./src/join-mediabunny.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

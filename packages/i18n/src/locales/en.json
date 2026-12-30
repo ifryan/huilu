@@ -113,11 +113,13 @@
     "goSettings": "Open settings",
     "queued": "Waiting to be processed…",
     "step": {
+      "merge": "Joining recordings…",
       "transcribe": "Transcribing…",
       "summarize": "Writing the summary…",
       "write": "Saving to the data folder…"
     },
     "stepName": {
+      "merge": "Joining recordings",
       "transcribe": "Transcription",
       "summarize": "Summary",
       "write": "Saving to the data folder"
@@ -491,5 +493,179 @@
     "titleSaved": "Meeting title saved.",
     "archived": "Meeting archived. Restore it from Archived.",
     "restored": "Meeting restored."
+  },
+  "desktop": {
+    "continuation": {
+      "audio": "Continue audio recording",
+      "video": "Continue recording",
+      "recording": "Continuing · {{title}}",
+      "title": "{{title}} (continued)",
+      "marker": "Continued",
+      "busy": "Stop the current recording before continuing this one",
+      "merging": "Adding the latest recording",
+      "unavailable": "Can’t read the original audio or video. Check the files before continuing."
+    },
+    "preferences": {
+      "recording": "Recording",
+      "shortcut": "Start or stop recording",
+      "shortcutEmpty": "Set shortcut",
+      "shortcutPrompt": "Press a key combination",
+      "shortcutInvalid": "Hold a modifier and press another key",
+      "shortcutUnavailable": "Another app may be using this shortcut. Try a different combination.",
+      "clear": "Clear",
+      "frameRate": "Frame rate",
+      "fps": "{{value}} fps",
+      "meetingLanguage": "Meeting language",
+      "launchAtLogin": "Launch at login",
+      "deviceUnavailable": "Selected microphone unavailable",
+      "deviceFailed": "Could not list microphones. Check your devices and permissions.",
+      "saveFailed": "Could not save settings. Try again.",
+      "folderHint": "Choose the same data folder you used with the HuiLu extension to see your previous meetings."
+    },
+    "permissions": {
+      "title": "Permissions",
+      "microphone": "Microphone",
+      "systemAudio": "System audio",
+      "screen": "Screen recording",
+      "status": {
+        "not-determined": "Not requested",
+        "granted": "Allowed",
+        "denied": "Denied",
+        "restricted": "Restricted",
+        "unknown": "Not checked"
+      },
+      "request": "Request access",
+      "checkAudio": "Check system audio",
+      "open": "Open System Settings",
+      "refresh": "Refresh permissions",
+      "failed": "Could not update permissions. Check System Settings and try again."
+    },
+    "start": "Start recording",
+    "history": "All recordings",
+    "close": "Close",
+    "empty": "Record your first meeting to see the notes here.",
+    "shortcutHint": "Press {{shortcut}} to start or stop recording",
+    "entryTime": "{{date}} · {{duration}}",
+    "processing": "Processing",
+    "needsAttention": "Needs attention",
+    "menu": {
+      "start": "Start recording · {{source}}",
+      "startShortcut": "Start recording · {{source}}    {{shortcut}}",
+      "choose": "Choose what to record…",
+      "open": "Open HuiLu",
+      "settings": "Settings…",
+      "quit": "Quit",
+      "showBar": "Show floating bar",
+      "elapsed": "Recorded {{time}}"
+    },
+    "quit": {
+      "title": "Stop recording and quit?",
+      "detail": "HuiLu will save this recording and resume preparing notes next time you open the app.",
+      "confirm": "Stop and quit"
+    },
+    "notice": {
+      "detached": "Couldn’t join the recordings. Saved the new recording separately.",
+      "ready": "Meeting notes are ready",
+      "transcript": "Transcript is ready",
+      "failed": "Couldn’t generate meeting notes",
+      "readyTitle": "Notes ready · {{title}}",
+      "transcriptTitle": "Transcript is ready · {{title}}",
+      "failedTitle": "Notes failed · {{title}}",
+      "autoStopped": "No sound for 30 minutes. The recording was stopped and saved.",
+      "saved": "Recording saved",
+      "processing": "Saved and processing"
+    },
+    "source": {
+      "title": "Choose what to record",
+      "audio": "Audio only",
+      "screen": "Screen",
+      "window": "Window",
+      "switch": "Switch source",
+      "refresh": "Refresh sources",
+      "loading": "Loading screens and windows…",
+      "empty": "No windows available",
+      "gone": "The last window closed. Choose another source.",
+      "permission": "Allow HuiLu to record screens and windows in system settings.",
+      "loadFailed": "Couldn’t load screens and windows. Refresh to try again.",
+      "noAudio": "Turn on system audio or the microphone"
+    },
+    "recording": {
+      "recording": "Recording",
+      "starting": "Preparing",
+      "stopping": "Saving",
+      "paused": "Paused",
+      "pause": "Pause recording",
+      "resume": "Resume recording",
+      "stop": "Stop recording",
+      "confirm": "Click again to stop",
+      "keep": "Keep recording",
+      "background": "Recording continues even if you switch windows or close this one.",
+      "off": "Off",
+      "reconnecting": "Reconnecting",
+      "systemLost": "System audio disconnected. Reconnecting…",
+      "micLost": "Microphone disconnected. Reconnecting…",
+      "micPermissionPrompt": "Allow microphone access in the system prompt.",
+      "micPending": "Waiting for the microphone. System audio is recording.",
+      "micDenied": "No microphone access. Only system audio is being recorded.",
+      "micDeniedShort": "No microphone access",
+      "sourceLost": "Window closed or minimized. Audio is still recording.",
+      "screenLost": "Screen capture stopped. Audio is still recording.",
+      "videoLost": "Window closed or minimized",
+      "micSilent": "No sound from the microphone",
+      "silent": "No sound detected",
+      "silentPrompt": "No sound for 10 minutes. Keep recording?",
+      "videoOnly": "Video only. Transcription is unavailable."
+    },
+    "bar": {
+      "expand": "Open HuiLu",
+      "hide": "Hide floating bar"
+    },
+    "error": {
+      "systemAudio": "System audio is unavailable. Recording didn’t start. Check permissions and your output device.",
+      "micOnly": "Use microphone only this time",
+      "micTimeout": "The microphone did not respond in time. Recording didn’t start. Check permissions and the device connection, then try again.",
+      "micPermission": "Recording didn’t start because microphone access was denied.",
+      "screen": "Allow screen recording for HuiLu in system settings.",
+      "interrupted": "Recording was interrupted. Recovering saved content.",
+      "capture": "Can’t capture this source. Choose another screen or window.",
+      "noData": "There was nothing to save",
+      "partial": "Recording ended unexpectedly. Check what was saved.",
+      "access": "Can’t access the recording device. Check its permissions and connection.",
+      "unavailable": "Couldn’t complete the action. Try again."
+    },
+    "shell": {
+      "nav": {
+        "history": "All recordings"
+      },
+      "history": {
+        "unfinishedHint": "The recording was interrupted. Reopen HuiLu to try recovery."
+      },
+      "processing": {
+        "waitingFolder": "Results are saved locally and will be copied when you choose a data folder.",
+        "error": {
+          "audioInspectionFailed": "Couldn’t check the audio. Transcription stopped. Check that the recording plays.",
+          "silentAudio": "The recording was silent. The original file was saved. Check system audio and the microphone."
+        }
+      },
+      "settings": {
+        "folder": {
+          "pathNote": "Only the folder name is shown."
+        }
+      },
+      "readiness": {
+        "folderNote": "Recordings stay on this device until folder access is granted."
+      },
+      "providers": {
+        "field": {
+          "clientHeadersHint": "Only GLM Coding Plan requests use Claude Code CLI headers. This is experimental and not officially supported."
+        },
+        "preset": {
+          "ollamaHint": "Start Ollama on this computer and allow requests from HuiLu."
+        }
+      },
+      "result": {
+        "aacUnavailable": "This device can’t encode M4A. Download the original audio."
+      }
+    }
   }
 }

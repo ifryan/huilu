@@ -16,6 +16,8 @@ export const RecordingState = z.enum(['recording', 'paused', 'stopped'])
 export type RecordingState = z.infer<typeof RecordingState>
 
 export const TrackManifest = z.object({
+  /** 未指定时使用轨道名。续录写到新目录，由 manifest 一次切换两条轨道。 */
+  dir: z.string().min(1).optional(),
   mimeType: z.string(),
   /** 已写入且校验通过的分片数，分片文件名为 000001.part 起连续编号 */
   chunks: z.number().int().nonnegative(),
@@ -53,6 +55,8 @@ export const RecordingManifest = z.object({
   endReason: EndReason.optional(),
   error: z.string().optional(),
   tracks: z.partialRecord(TrackName, TrackManifest),
+  continues: z.object({ id: z.string(), folderDir: z.string().optional() }).optional(),
+  parts: z.array(z.object({ id: z.string(), startMs: z.number().int().nonnegative() })).optional(),
 })
 export type RecordingManifest = z.infer<typeof RecordingManifest>
 

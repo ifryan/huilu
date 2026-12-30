@@ -28,6 +28,8 @@ const MEETING = 'meeting.json'
 
 export const chunkFileName = (seq: number) => `${String(seq).padStart(6, '0')}.part`
 
+export type ChunkWrite = { type: 'write'; position: number; data: Uint8Array<ArrayBuffer> }
+
 function byteLength(data: Blob | string): number {
   return typeof data === 'string' ? new TextEncoder().encode(data).byteLength : data.size
 }
@@ -69,14 +71,14 @@ async function readText(dir: FileSystemDirectoryHandle, name: string): Promise<s
 
 /** 单个录制在 OPFS 中的目录：recordings/<id>/{manifest.json, meeting.json, video/, audio/} */
 export class RecordingDir implements RecordingDirSink {
-  readonly #tracks = new Map<TrackName, FileSystemDirectoryHandle>()
+  readonly #tracks = new Map<string, FileSystemDirectoryHandle>()
 
   constructor(
     readonly id: string,
     readonly handle: FileSystemDirectoryHandle,
   ) {}
 
-  async #trackDir(track: TrackName, create = true) {
+  async #trackDir(track: string, create = true) {
     let dir = this.#tracks.get(track)
     if (!dir) {
       dir = await this.handle.getDirectoryHandle(track, { create })
@@ -87,6 +89,39 @@ export class RecordingDir implements RecordingDirSink {
 
   async writeChunk(track: TrackName, seq: number, data: Blob): Promise<void> {
     await writeVerified(await this.#trackDir(track), chunkFileName(seq), data)
+  }
+
+  /** 封装器会回头改文件头，校验最大写入位置，不能把各次写入量直接相加。 */
+  async writeStream<T>(dir: string, produce: (stream: WritableStream<ChunkWrite>) => Promise<T>) {
+    const handle = await (
+      await this.#trackDir(dir)
+    ).getFileHandle(chunkFileName(1), { create: true })
+    const writable = await handle.createWritable()
+    let expected = 0
+    try {
+      const result = await produce(
+        new WritableStream<ChunkWrite>({
+          async write(chunk) {
+            await writable.write(chunk)
+            expected = Math.max(expected, chunk.position + chunk.data.byteLength)
+          },
+        }),
+      )
+      await writable.close()
+      const file = await handle.getFile()
+      if (!expected || file.size !== expected) {
+        throw new ChunkWriteError(`${dir}: wrote ${file.size} of ${expected} bytes`)
+      }
+      return { result, file }
+    } catch (error) {
+      await writable.abort().catch(() => {})
+      throw error
+    }
+  }
+
+  async removeTrack(dir: string) {
+    this.#tracks.delete(dir)
+    await this.handle.removeEntry(dir, { recursive: true })
   }
 
   async writeManifest(manifest: RecordingManifest): Promise<void> {
@@ -116,10 +151,10 @@ export class RecordingDir implements RecordingDirSink {
    * 磁盘上从 000001 开始连续、非空的分片大小。中途出现缺号或 0 字节时截断：
    * 之后的数据无法可靠地按顺序拼接。
    */
-  async scanChunks(track: TrackName): Promise<number[]> {
+  async scanChunks(track: TrackName, subdir?: string): Promise<number[]> {
     let dir: FileSystemDirectoryHandle
     try {
-      dir = await this.#trackDir(track, false)
+      dir = await this.#trackDir(subdir ?? track, false)
     } catch {
       return []
     }
@@ -141,8 +176,8 @@ export class RecordingDir implements RecordingDirSink {
    * 按顺序拼接前 chunks 个分片（File 是惰性的，不会把内容读进内存）。
    * MediaRecorder 的 timeslice 输出本身是一条连续字节流，直接拼接即可播放。
    */
-  async readTrack(track: TrackName, chunks: number, type: string): Promise<Blob> {
-    const dir = await this.#trackDir(track, false)
+  async readTrack(track: TrackName, chunks: number, type: string, subdir?: string): Promise<Blob> {
+    const dir = await this.#trackDir(subdir ?? track, false)
     const parts: File[] = []
     for (let seq = 1; seq <= chunks; seq++) {
       parts.push(await (await dir.getFileHandle(chunkFileName(seq))).getFile())

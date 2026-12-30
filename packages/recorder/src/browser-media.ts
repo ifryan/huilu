@@ -10,6 +10,7 @@ import {
 } from './media'
 import { levelFromSamples, peakFromSamples } from './audio-level'
 import { videoDimensions } from './quality'
+import { canStabilizeVideo, stabilizeVideoTrack, type StableVideo } from './stabilize-video'
 
 /**
  * Chrome 的 chromeMediaSource 约束（tabCapture / desktopCapture 的 streamId 需要用它取流）。
@@ -79,12 +80,17 @@ export async function mixCapturedStream(
   const warnings: RecorderWarning[] = []
   let mic: MediaStream | undefined
   let ctx: AudioContext | undefined
+  const videoTrack = source.getVideoTracks()[0]
+  let stable: StableVideo | undefined
   let stopped = false
   let peakTimer: ReturnType<typeof setInterval> | undefined
   const stopAll = () => {
     stopped = true
     clearInterval(peakTimer)
-    source.getTracks().forEach((t) => t.stop())
+    stable?.stop()
+    for (const track of source.getTracks()) {
+      if (!stable || track !== videoTrack) track.stop()
+    }
     mic?.getTracks().forEach((t) => t.stop())
     void ctx?.close().catch((error: unknown) => console.warn('[huilu] audio cleanup failed', error))
   }
@@ -191,16 +197,29 @@ export async function mixCapturedStream(
 
     const audioTrack = mix.stream.getAudioTracks()[0]
     if (!audioTrack) throw new Error('AudioContext produced no audio track')
-    const videoTrack = source.getVideoTracks()[0]
     const settings = videoTrack?.getSettings()
+    // 窗口缩放不能让录制中的编码尺寸改变。停止共享仍由原始轨道通知。
+    if (
+      req.mode === 'video' &&
+      videoTrack &&
+      videoTrack.readyState !== 'ended' &&
+      canStabilizeVideo()
+    ) {
+      stable = await stabilizeVideoTrack(videoTrack, videoDimensions(req.quality))
+    }
 
     return {
-      videoTrack,
+      videoTrack: stable?.track ?? videoTrack,
+      requestVideoFrame: stable?.requestFrame,
       audioTrack,
       transcriptAudioTrack,
       videoSettings:
         req.mode === 'video' && settings
-          ? { width: settings.width, height: settings.height, fps: settings.frameRate }
+          ? {
+              width: stable?.width ?? settings.width,
+              height: stable?.height ?? settings.height,
+              fps: settings.frameRate,
+            }
           : undefined,
       audioLevel() {
         if (!hasAudio || ctx?.state !== 'running') return 0

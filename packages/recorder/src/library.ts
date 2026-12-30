@@ -11,6 +11,7 @@ import type { RecordingStore } from './store'
 export type LocalRecordingState = 'saved' | 'partial' | 'unfinished' | 'damaged'
 
 export interface LocalRecordingTrack {
+  dir?: string
   mimeType: string
   chunks: number
   bytes: number
@@ -18,6 +19,7 @@ export interface LocalRecordingTrack {
 
 /** OPFS 中一场录制的概要，历史列表用；只读，不修改任何文件 */
 export interface LocalRecording {
+  continues?: string
   id: string
   title: string
   state: LocalRecordingState
@@ -59,11 +61,18 @@ export async function listLocalRecordings(store: RecordingStore): Promise<LocalR
     const meeting = await dir.readMeeting().catch(() => undefined)
     const tracks: LocalRecording['tracks'] = {}
     for (const [name, t] of Object.entries(manifest.tracks)) {
-      if (t) tracks[name as TrackName] = { mimeType: t.mimeType, chunks: t.chunks, bytes: t.bytes }
+      if (t)
+        tracks[name as TrackName] = {
+          mimeType: t.mimeType,
+          chunks: t.chunks,
+          bytes: t.bytes,
+          dir: t.dir,
+        }
     }
     out.push({
       id,
       title: meeting?.title ?? manifest.title,
+      continues: manifest.continues?.id,
       archived: meeting?.archived,
       state: isUnfinished(manifest)
         ? 'unfinished'

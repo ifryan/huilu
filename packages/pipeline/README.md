@@ -7,15 +7,18 @@ search, exports, and editing are U-35 or later work.
 
 ## Runtime and recovery
 
-`apps/extension/entrypoints/offscreen/main.ts` owns the only queue writer. The
+Each host has one queue writer. The desktop app uses its hidden recording engine.
+The extension uses `apps/extension/entrypoints/offscreen/main.ts`. The
 service worker reads jobs, creates the offscreen document, and supplies current
 service settings and endpoint permission checks. The UI reads jobs and sends
 `processMeeting` messages; it must not instantiate another queue writer.
 
 - Jobs live in IndexedDB database `huilu-pipeline`, version 1, store `jobs`, keyed
   by `meetingId`. This is native IndexedDB, independent of the future Dexie index.
-- The queue executes one meeting at a time. Steps are `transcribe`, `summarize`,
-  and `write`; completed artifacts are reused on retry.
+- The queue executes one meeting at a time. Desktop continuations add a `merge`
+  step before `transcribe`, `summarize` and `write`. The job records the start
+  of the new audio before switching tracks and reuses the saved transcript
+  on summary retries. See [desktop continuations](../../docs/ARCHITECTURE.md#桌面续录).
 - On document startup, `running` jobs become `queued` and their interrupted attempt
   is refunded. Waiting jobs are reconciled against the saved handle's current
   `queryPermission`; no worker requests permission. The service worker wakes the
@@ -84,7 +87,7 @@ OPFS /recordings/<meetingId>/
   pieces/000.json ...             private per-slice retry cache
 
 <selected folder>/<local-date>_<HHmm>_<sanitized-title>[ (N)]/
-  .huilu-owner.json               id, optional pending / markdownComplete; private write journal
+  .huilu-owner.json               ownership, pending write and Markdown fingerprint
   audio.webm                     actual audio container extension may differ
   video.mp4                      optional; actual container extension may differ
   transcript.json
@@ -105,7 +108,11 @@ arbitrary names and empty subdirectories, before reservation.
 U-35 should prefer the authorized data folder for completed meetings and user
 edits. OPFS is the fallback for recordings and intermediate results that have not
 been written. Do not delete OPFS media or completed intermediate results as part
-of a retry. Folder writes preserve valid JSON, completed Markdown edits, and same-size media;
+of a retry. Ordinary retries preserve existing media in a committed folder regardless
+of size. They preserve valid JSON and completed Markdown edits. During a continuation,
+the desktop engine publishes the joined media and updates the raw transcript. Before
+replacing Markdown it backs up edited or unrecognized content to `summary.previous.md`
+or a numbered variant. On ordinary writes,
 empty/malformed or journaled incomplete generated artifacts are repaired and new
 text writes are read back exactly before the final metadata commit. Markdown has
 no semantic schema, so completion uses the private journal (or legacy ready metadata
@@ -202,7 +209,7 @@ IDs in transcript/summary files. Consumers must use `mappedTranscript` and
 `mappedSummary` from core to resolve them; the pipeline applies the same mapping
 when generating a follow-up summary. Action-item owners remain free text.
 Generated Markdown exports reflect the current structured guide and speaker
-names; the original `summary.md` file is not overwritten.
+names. Exports leave the original `summary.md` file intact.
 
 UI edits and the pipeline's final write share a per-meeting Web Lock. Title and
 name edits compare their previous field value; merges compare `editRevision`.

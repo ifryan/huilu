@@ -153,7 +153,7 @@ export class RecorderController<S extends RecordingSink = RecordingStore> {
 
     for (const name of Object.keys(manifest.tracks) as TrackName[]) {
       const track = manifest.tracks[name]!
-      const sizes = await dir.scanChunks(name)
+      const sizes = await dir.scanChunks(name, track.dir)
       manifest.tracks[name] = {
         ...track,
         chunks: sizes.length,

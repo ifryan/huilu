@@ -18,7 +18,11 @@ const QUIET_WINDOW_S = 0.4
  * 流式解码所有声道；发现信号即返回，内存不随会议时长增长。
  * 解码失败 / 无帧不是静音，交由管线显示检查失败，不能上传猜测。
  */
-export async function audioHasSignal(blob: Blob, signal: AbortSignal): Promise<boolean> {
+export async function audioHasSignal(
+  blob: Blob,
+  signal: AbortSignal,
+  fromSeconds = 0,
+): Promise<boolean> {
   const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS })
   try {
     signal.throwIfAborted()
@@ -26,7 +30,7 @@ export async function audioHasSignal(blob: Blob, signal: AbortSignal): Promise<b
     if (!track) throw new Error('No audio track')
     const sink = new AudioSampleSink(track)
     let frames = 0
-    for await (const sample of sink.samples()) {
+    for await (const sample of sink.samples(fromSeconds)) {
       try {
         signal.throwIfAborted()
         frames += sample.numberOfFrames

@@ -16,6 +16,7 @@ import {
   MAX_AUTO_ATTEMPTS,
   ProcessingQueue,
   type ProcessingDeps,
+  type Continuations,
   type MeetingSource,
   type ResolvedServices,
 } from './processor'
@@ -105,6 +106,7 @@ function setup(
     services?: Partial<ResolvedServices>
     splitter?: AudioSplitter
     audioHasSignal?: ProcessingDeps['audioHasSignal']
+    autoTitle?: ProcessingDeps['autoTitle']
   } = {},
 ) {
   let stored: Meeting | undefined = options.meeting ?? meeting()
@@ -155,6 +157,7 @@ function setup(
     services: async () => services,
     splitter: options.splitter,
     audioHasSignal: options.audioHasSignal,
+    autoTitle: options.autoTitle,
     now: () => now,
     startRetryMs: undefined as number | undefined,
     storageRetryMs: 5 as number | undefined,
@@ -189,7 +192,628 @@ function setup(
 
 const DIR = '2026-09-28_1030_需求评审'
 
+describe('ProcessingQueue 续录', () => {
+  type Fixture = ReturnType<typeof setup>
+  function continuation(t: Fixture) {
+    const waiting = new Set<string>()
+    const committed = new Set<string>()
+    const detached = new Map<string, Meeting>()
+    const audio = new Blob(['new audio'], { type: 'audio/webm' })
+    const source: MeetingSource = {
+      ...t.source,
+      readMeeting: async (id) => (id === MEETING_ID ? t.source.readMeeting(id) : detached.get(id)),
+      writeMeeting: async (id, m) => {
+        if (id === MEETING_ID) await t.source.writeMeeting(id, m)
+        else detached.set(id, m)
+      },
+      readMedia: async (id) => {
+        const media = await t.source.readMedia(id)
+        return media.map(({ name, blob }) => ({ name, blob: new Blob([blob, ...committed]) }))
+      },
+    }
+    const abort = vi.fn((_point: string) => {})
+    const commit = vi.fn(async (m: Meeting, partId: string) => {
+      committed.add(partId)
+      await t.source.writeMeeting(m.id, {
+        ...m,
+        durationMs: m.durationMs + 10000,
+        markers: [...m.markers, { id: partId, atMs: m.durationMs, label: '续录' }],
+      })
+      abort('commit')
+    })
+    const parts = {
+      committed: async (id: string, partId: string) => id === MEETING_ID && committed.has(partId),
+      async pending(id: string) {
+        if (id !== MEETING_ID) return []
+        for (const part of committed) waiting.delete(part)
+        return [...waiting]
+      },
+      join: vi.fn(
+        async (m: Meeting, partId: string, options: Parameters<Continuations['join']>[2]) => {
+          options.signal.throwIfAborted()
+          abort('join')
+          return { startMs: m.durationMs, commit: () => commit(m, partId) }
+        },
+      ),
+      remove: vi.fn(async (id: string) => {
+        abort('beforeRemove')
+        waiting.delete(id)
+        abort('remove')
+      }),
+      detach: vi.fn(async (id: string) => {
+        waiting.delete(id)
+        detached.set(id, meeting({ id, title: '周会（续录）', durationMs: 10000 }))
+      }),
+      sliceAudio: vi.fn(async (_blob: Blob, fromMs: number) => ({ blob: audio, startMs: fromMs })),
+      changed: vi.fn(),
+    }
+    const create = () =>
+      new ProcessingQueue({
+        ...t.deps,
+        source,
+        continuations: parts,
+        onChange(job) {
+          if (job.state === 'running' && job.merge?.partId && job.append) abort('save')
+        },
+      })
+    const queue = create()
+    return { queue, create, waiting, committed, detached, source, parts, commit, abort, audio }
+  }
+
+  async function saved(t: Fixture) {
+    const idle = t.onIdle()
+    await t.queue.enqueue(MEETING_ID)
+    await idle
+    vi.mocked(t.transcription.transcribe).mockClear()
+    vi.mocked(t.llm.generateObject).mockClear()
+    t.transcription.capabilities.diarization = false
+    t.folder.writes = []
+  }
+
+  it.each(['join', 'save', 'commit', 'beforeRemove', 'remove'])(
+    '在 %s 处中断，重启只接一次、转写一次',
+    async (point) => {
+      const t = setup()
+      await saved(t)
+      const c = continuation(t)
+      c.waiting.add('p')
+      c.abort.mockImplementation((where) => {
+        if (where === point) {
+          c.queue.stop()
+          if (where === 'beforeRemove') throw new Error('interrupted')
+        }
+      })
+      await c.queue.append(MEETING_ID)
+      await t.settle()
+      expect((await t.job())?.state).toBe('queued')
+      expect(t.transcription.transcribe).not.toHaveBeenCalled()
+      c.abort.mockReset()
+      const restarted = c.create()
+      const idle = t.onIdle()
+      await restarted.start()
+      await idle
+      expect(c.commit).toHaveBeenCalledOnce()
+      expect(c.waiting.size).toBe(0)
+      expect(t.transcription.transcribe).toHaveBeenCalledOnce()
+      expect((await t.job())?.state).toBe('done')
+      expect((await t.job())?.append).toBeUndefined()
+      expect(await t.folder.json(`${DIR}/meeting.json`)).toMatchObject({
+        durationMs: 55000,
+        markers: [{ id: 'p', atMs: 45000 }],
+      })
+      expect((await t.folder.json(`${DIR}/transcript.json`)).segments).toHaveLength(4)
+    },
+  )
+
+  it('正在处理时不改运行中的副本，完成后处理续录', async () => {
+    let start!: () => void, release!: () => void
+    const entered = new Promise<void>((resolve) => {
+      start = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const t = setup({
+      transcribe: async () => {
+        start()
+        await gate
+        return transcript
+      },
+    })
+    t.transcription.capabilities.diarization = false
+    const c = continuation(t)
+    const idle = t.onIdle()
+    await c.queue.enqueue(MEETING_ID)
+    await entered
+    const before = await t.job()
+    c.waiting.add('p')
+    await c.queue.append(MEETING_ID)
+    expect(await t.job()).toEqual(before)
+    release()
+    await idle
+    expect(c.commit).toHaveBeenCalledOnce()
+    expect(c.parts.join.mock.calls[0]?.[2].folderDir).toBe(DIR)
+    expect(t.transcription.transcribe).toHaveBeenCalledTimes(2)
+    expect(t.source.meeting()?.durationMs).toBe(55000)
+  })
+
+  it('连续两段按顺序接到最新文件，只上传一次新增部分，按切片实际起点对齐', async () => {
+    const t = setup()
+    await saved(t)
+    const c = continuation(t)
+    c.waiting.add('part1').add('part2')
+    c.parts.sliceAudio.mockResolvedValueOnce({ blob: c.audio, startMs: 44960 })
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect(c.commit.mock.calls.map(([m, id]) => [m.durationMs, id])).toEqual([
+      [45000, 'part1'],
+      [55000, 'part2'],
+    ])
+    expect(c.parts.sliceAudio).toHaveBeenCalledExactlyOnceWith(expect.any(Blob), 45000)
+    expect(t.transcription.transcribe).toHaveBeenCalledOnce()
+    expect(vi.mocked(t.transcription.transcribe).mock.calls[0]?.[0]).toMatchObject({
+      blob: c.audio,
+      durationMs: 20040,
+    })
+    const raw = await t.folder.json(`${DIR}/transcript.json`)
+    expect(raw.segments[2].startMs).toBe(45720)
+    expect(t.source.meeting()?.markers.map((m) => m.atMs)).toEqual([45000, 55000])
+  })
+
+  it('首次纪要失败后续录，用 AI 标题替换默认名，补写目录时不重复生成', async () => {
+    const initial = 'Meeting_20260928_103000'
+    const title = '登录页需求评审'
+    const t = setup({
+      meeting: meeting({ title: initial }),
+      autoTitle: (m) => m.title === initial,
+      generate: async () => ({ ...summary, title }),
+    })
+    vi.mocked(t.llm.generateObject).mockRejectedValueOnce(new ProviderError('unauthorized'))
+    await saved(t)
+    expect(await t.job()).toMatchObject({ state: 'failed', step: 'summarize' })
+    expect(t.source.meeting()?.title).toBe(initial)
+
+    t.folder.ready = false
+    const c = continuation(t)
+    c.waiting.add('p')
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect(await t.job()).toMatchObject({ state: 'waitingFolder', append: { transcribed: true } })
+    expect(t.source.meeting()?.title).toBe(title)
+
+    t.folder.ready = true
+    await c.queue.onFolderAuthorized()
+    await t.settle()
+    const dir = `2026-09-28_1030_${title}`
+    expect(await t.job()).toMatchObject({ state: 'done', folderDir: dir })
+    expect(await t.folder.json(`${dir}/meeting.json`)).toMatchObject({ title })
+    expect(t.llm.generateObject).toHaveBeenCalledOnce()
+  })
+
+  it('已转写未提交时按本机逐字稿接续，补写授权不重复计费', async () => {
+    const t = setup()
+    t.folder.ready = false
+    await saved(t)
+    const c = continuation(t)
+    c.waiting.add('p')
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect(await t.job()).toMatchObject({ state: 'waitingFolder', append: { transcribed: true } })
+    expect((await t.work.json(`${MEETING_ID}/transcript.json`)).segments).toHaveLength(4)
+    t.folder.ready = true
+    await c.queue.onFolderAuthorized()
+    await t.settle()
+    expect(t.transcription.transcribe).toHaveBeenCalledOnce()
+    expect(t.llm.generateObject).toHaveBeenCalledOnce()
+    expect((await t.folder.json(`${DIR}/transcript.json`)).segments).toHaveLength(4)
+  })
+
+  it.each([true, false])(
+    '原来没有逐字稿时按整场处理，未配置时不留下失败任务，配置=%s',
+    async (configured) => {
+      const t = setup()
+      if (!configured) t.services.transcription = { ok: false, issue: 'notConfigured' }
+      const c = continuation(t)
+      c.waiting.add('p')
+      await c.queue.append(MEETING_ID)
+      await t.settle()
+      expect(t.source.meeting()?.durationMs).toBe(55000)
+      expect(c.parts.sliceAudio).not.toHaveBeenCalled()
+      if (configured) {
+        expect(vi.mocked(t.transcription.transcribe).mock.calls[0]?.[0].durationMs).toBe(55000)
+        expect((await t.job())?.state).toBe('done')
+      } else {
+        expect(t.transcription.transcribe).not.toHaveBeenCalled()
+        expect(await t.job()).toBeUndefined()
+      }
+    },
+  )
+
+  it.each(['join', 'commit', 'deleted'])(
+    '接不上时保留原会议和任务，另存后自动处理新记录 (%s)',
+    async (reason) => {
+      const t = setup()
+      await saved(t)
+      const before = await t.job()
+      const local = structuredClone(t.source.meeting())
+      const c = continuation(t)
+      c.waiting.add('new')
+      if (reason === 'join') c.parts.join.mockRejectedValueOnce(new Error('mismatch'))
+      if (reason === 'commit') c.commit.mockRejectedValueOnce(new Error('write failed'))
+      if (reason === 'deleted') t.folder.files.clear()
+      const existing = new Map(t.folder.files)
+      await c.queue.append(MEETING_ID)
+      await t.settle()
+      expect(await t.job()).toEqual(before)
+      expect(t.source.meeting()).toEqual(local)
+      for (const [key, blob] of existing) expect(t.folder.files.get(key)).toBe(blob)
+      expect(c.parts.detach).toHaveBeenCalledWith('new')
+      expect(c.parts.remove).not.toHaveBeenCalled()
+      expect((await t.jobs.get('new'))?.state).toBe('done')
+      expect(t.transcription.transcribe).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('本机已生成的逐字稿损坏时，单独处理新段，不重新上传原录音', async () => {
+    const t = setup()
+    t.folder.ready = false
+    await saved(t)
+    const before = await t.job()
+    const c = continuation(t)
+    c.waiting.add('new')
+    await t.work.writeFile(`${MEETING_ID}/transcript.json`, '{')
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect(await t.job()).toEqual(before)
+    expect(c.parts.join).not.toHaveBeenCalled()
+    expect(c.parts.detach).toHaveBeenCalledWith('new')
+    expect(t.transcription.transcribe).toHaveBeenCalledOnce()
+    expect(vi.mocked(t.transcription.transcribe).mock.calls[0]?.[0].durationMs).toBe(10000)
+    expect(await t.work.text(`${MEETING_ID}/transcript.json`)).toBe('{')
+  })
+
+  it('数据文件夹未授权时不另存，重新授权后再接', async () => {
+    const t = setup()
+    await saved(t)
+    const c = continuation(t)
+    c.waiting.add('p')
+    t.folder.ready = false
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect(await t.job()).toMatchObject({ state: 'waitingFolder', step: 'merge' })
+    expect(c.parts.detach).not.toHaveBeenCalled()
+    expect(c.commit).not.toHaveBeenCalled()
+    t.folder.ready = true
+    await c.queue.onFolderAuthorized()
+    await t.settle()
+    expect(t.source.meeting()?.durationMs).toBe(55000)
+    expect((await t.job())?.state).toBe('done')
+  })
+
+  it('已提交会议先发布音视频，再转写。纪要报错后重试不重复转写', async () => {
+    const t = setup()
+    await saved(t)
+    const c = continuation(t)
+    c.waiting.add('p')
+    vi.mocked(t.transcription.transcribe).mockImplementationOnce(async () => {
+      expect((await t.folder.json(`${DIR}/meeting.json`)).durationMs).toBe(55000)
+      expect((await t.folder.readFile(`${DIR}/video.mp4`))?.size).toBe(501)
+      expect(c.parts.changed).toHaveBeenCalledWith(MEETING_ID)
+      return transcript
+    })
+    vi.mocked(t.llm.generateObject).mockRejectedValueOnce(new ProviderError('unauthorized'))
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect(await t.job()).toMatchObject({
+      state: 'failed',
+      step: 'summarize',
+      append: { fromMs: 45000, transcribed: true },
+    })
+    expect((await t.folder.json(`${DIR}/transcript.json`)).segments).toHaveLength(4)
+    await c.queue.enqueue(MEETING_ID)
+    await t.settle()
+    expect(await t.job()).toMatchObject({ state: 'done' })
+    expect((await t.job())?.append).toBeUndefined()
+    expect(t.transcription.transcribe).toHaveBeenCalledOnce()
+    expect(t.llm.generateObject).toHaveBeenCalledTimes(2)
+    expect(t.folder.writes.filter((p) => p.endsWith('.mp4'))).toHaveLength(1)
+    expect(t.folder.writes.filter((p) => p.endsWith('/transcript.json'))).toHaveLength(1)
+    expect(t.folder.files.has(`${DIR}/summary.previous.md`)).toBe(false)
+  })
+
+  it('新逐字稿等待授权后只补写，不再次请求服务', async () => {
+    const t = setup()
+    await saved(t)
+    const c = continuation(t)
+    c.waiting.add('p')
+    vi.mocked(t.transcription.transcribe).mockImplementationOnce(async () => {
+      t.folder.ready = false
+      return transcript
+    })
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect((await t.job())?.state).toBe('waitingFolder')
+    t.folder.ready = true
+    await c.queue.onFolderAuthorized()
+    await t.settle()
+    expect((await t.job())?.state).toBe('done')
+    expect(t.transcription.transcribe).toHaveBeenCalledOnce()
+    expect((await t.folder.json(`${DIR}/transcript.json`)).segments).toHaveLength(4)
+  })
+
+  it('保留原始发言人、用户修改和已有备份，只把合并关系用于对齐和生成纪要', async () => {
+    const t = setup()
+    await saved(t)
+    t.transcription.capabilities.diarization = true
+    const c = continuation(t)
+    c.waiting.add('p')
+    const changes = {
+      title: '用户标题',
+      favorite: true,
+      editRevision: 3,
+      speakerAliases: { '1': '0' },
+      speakers: [
+        { id: '0', name: '赵总' },
+        { id: '1', name: '李总' },
+      ],
+    }
+    await t.folder.writeFile(
+      `${DIR}/meeting.json`,
+      JSON.stringify({ ...(await t.folder.json(`${DIR}/meeting.json`)), ...changes }),
+    )
+    await t.folder.writeFile(`${DIR}/summary.previous.md`, '更早的备份')
+    await t.folder.writeFile(`${DIR}/summary.md`, '原来的手写内容')
+    const old = structuredClone(transcript)
+    old.segments[1]!.text = '用户修正过的原文'
+    await t.folder.writeFile(`${DIR}/transcript.json`, JSON.stringify(old))
+    vi.mocked(t.transcription.transcribe).mockResolvedValueOnce({
+      language: 'zh',
+      segments: [
+        { speakerId: '4', startMs: 3900, endMs: 6120, text: '仅用于认人' },
+        { speakerId: '4', startMs: 45100, endMs: 46100, text: '续录发言' },
+        { speakerId: '5', startMs: 47100, endMs: 48100, text: '新增发言人' },
+      ],
+    })
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect(c.parts.sliceAudio).toHaveBeenCalledWith(expect.any(Blob), 0)
+    const raw = await t.folder.json(`${DIR}/transcript.json`)
+    expect(raw.segments.slice(0, 2)).toEqual(old.segments)
+    expect(raw.segments.map((s: { speakerId: string }) => s.speakerId)).toEqual([
+      '0',
+      '1',
+      '0',
+      '5',
+    ])
+    const updated = await t.folder.json(`${DIR}/meeting.json`)
+    expect(updated).toMatchObject({
+      ...changes,
+      speakers: [...changes.speakers, { id: '5', name: '发言人 3' }],
+    })
+    expect(await t.folder.text(`${DIR}/summary.previous.md`)).toBe('更早的备份')
+    expect(await t.folder.text(`${DIR}/summary.previous.2.md`)).toBe('原来的手写内容')
+    expect(await t.folder.text(`${DIR}/summary.md`)).toContain('# 用户标题')
+    const prompt = vi.mocked(t.llm.generateObject).mock.calls[0]?.[0].prompt
+    expect(prompt).toContain('赵总: 用户修正过的原文')
+    expect(prompt).toContain('赵总: 续录发言')
+    expect(prompt).not.toContain('仅用于认人')
+  })
+
+  it('原记录只有数据文件夹且没有写入指纹时也会备份 Markdown', async () => {
+    const t = setup()
+    await saved(t)
+    await t.jobs.delete(MEETING_ID)
+    t.work.files.clear()
+    await t.folder.writeFile(`${DIR}/.huilu-owner.json`, JSON.stringify({ id: MEETING_ID }))
+    const original = await t.folder.text(`${DIR}/summary.md`)
+    const c = continuation(t)
+    c.waiting.add('p')
+    const read = c.source.readMeeting
+    c.source.readMeeting = async (id) => (c.committed.size ? read(id) : undefined)
+    await c.queue.append(MEETING_ID, DIR)
+    await t.settle()
+    expect((await t.job())?.state).toBe('done')
+    expect(await t.folder.text(`${DIR}/summary.previous.md`)).toBe(original)
+    expect(t.transcription.transcribe).toHaveBeenCalledOnce()
+  })
+
+  it.each(['silent', 'empty', 'contextOnly'])('新增部分没有人声时保留原件 (%s)', async (kind) => {
+    const inspect = vi.fn(async () => true)
+    const t = setup({ audioHasSignal: inspect })
+    await saved(t)
+    const c = continuation(t)
+    c.waiting.add('p')
+    t.transcription.capabilities.diarization = true
+    if (kind === 'silent') inspect.mockResolvedValueOnce(false)
+    if (kind === 'empty')
+      vi.mocked(t.transcription.transcribe).mockResolvedValueOnce({ language: 'zh', segments: [] })
+    const before = await t.folder.text(`${DIR}/summary.md`)
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect((await t.job())?.state).toBe('done')
+    expect((await t.job())?.append).toBeUndefined()
+    expect(t.transcription.transcribe).toHaveBeenCalledTimes(kind === 'silent' ? 0 : 1)
+    expect(inspect).toHaveBeenLastCalledWith(c.audio, expect.any(AbortSignal), 45)
+    expect(t.llm.generateObject).not.toHaveBeenCalled()
+    expect(await t.folder.text(`${DIR}/summary.md`)).toEqual(before)
+    expect(await t.folder.json(`${DIR}/transcript.json`)).toEqual(transcript)
+  })
+
+  it('没有模型时保留待生成标志，下一段从新接缝转写，补生成时包含全文', async () => {
+    const t = setup()
+    await saved(t)
+    t.services.llm = { ok: false, issue: 'notConfigured' }
+    const c = continuation(t)
+    for (const id of ['p1', 'p2']) {
+      c.waiting.add(id)
+      await c.queue.append(MEETING_ID)
+      await t.settle()
+      expect(await t.job()).toMatchObject({
+        state: 'done',
+        summary: { state: 'skipped' },
+        append: { transcribed: true },
+      })
+    }
+    expect(c.parts.sliceAudio.mock.calls.map(([, start]) => start)).toEqual([45000, 55000])
+    t.services.llm = { ok: true, provider: t.llm, config: {} }
+    await c.queue.enqueue(MEETING_ID)
+    await t.settle()
+    expect(t.transcription.transcribe).toHaveBeenCalledTimes(2)
+    expect(t.llm.generateObject).toHaveBeenCalledOnce()
+    const prompt = vi.mocked(t.llm.generateObject).mock.calls[0]?.[0].prompt
+    expect(prompt).toContain('45760')
+    expect(prompt).toContain('55760')
+    expect((await t.job())?.append).toBeUndefined()
+  })
+
+  it('续录后还没补纪要，又接了一段静音，保留待生成状态和手改的 Markdown', async () => {
+    const t = setup()
+    await saved(t)
+    const c = continuation(t)
+    await t.folder.writeFile(`${DIR}/summary.md`, '保留这份手改内容')
+    t.services.llm = { ok: false, issue: 'notConfigured' }
+    c.waiting.add('speech')
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    const raw = await t.folder.text(`${DIR}/transcript.json`)
+    vi.mocked(t.transcription.transcribe).mockResolvedValueOnce({ language: 'zh', segments: [] })
+    c.waiting.add('silent')
+    await c.queue.append(MEETING_ID)
+    await t.settle()
+    expect(await t.job()).toMatchObject({
+      state: 'done',
+      summary: { state: 'skipped', reason: 'notConfigured' },
+      append: { transcribed: true },
+      checkpoints: { transcriptPart: 'speech' },
+    })
+    expect(await t.folder.text(`${DIR}/transcript.json`)).toBe(raw)
+    expect(await t.folder.text(`${DIR}/summary.md`)).toBe('保留这份手改内容')
+    t.services.llm = { ok: true, provider: t.llm, config: {} }
+    await c.queue.enqueue(MEETING_ID)
+    await t.settle()
+    expect(t.transcription.transcribe).toHaveBeenCalledTimes(2)
+    expect(t.llm.generateObject).toHaveBeenCalledOnce()
+    expect(vi.mocked(t.llm.generateObject).mock.calls[0]?.[0].prompt).toContain('45760')
+    expect(await t.folder.text(`${DIR}/summary.previous.md`)).toBe('保留这份手改内容')
+    expect((await t.job())?.append).toBeUndefined()
+  })
+
+  it('普通补处理保留目录里更长的音视频，只补缺失文件', async () => {
+    const t = setup({ services: { llm: { ok: false, issue: 'notConfigured' } } })
+    await saved(t)
+    const longer = new Blob([new Uint8Array(5000)])
+    for (const name of ['video.mp4', 'audio.webm'])
+      await t.folder.writeFile(`${DIR}/${name}`, longer)
+    t.services.llm = { ok: true, provider: t.llm, config: {} }
+    await t.queue.enqueue(MEETING_ID)
+    await t.settle()
+    for (const name of ['video.mp4', 'audio.webm'])
+      expect(await t.folder.readFile(`${DIR}/${name}`)).toBe(longer)
+    t.folder.files.delete(`${DIR}/audio.webm`)
+    await t.queue.enqueue(MEETING_ID)
+    await t.settle()
+    expect((await t.folder.readFile(`${DIR}/audio.webm`))?.size).toBe(200)
+    expect(await t.folder.readFile(`${DIR}/video.mp4`)).toBe(longer)
+  })
+})
+
+describe('ProcessingQueue automatic titles', () => {
+  const defaultTitle = 'Meeting_20260928_103000'
+  const autoTitle = (m: Meeting) => m.title === defaultTitle
+
+  it('saves the local title before authorization and reuses it without calling the LLM twice', async () => {
+    const t = setup({
+      meeting: meeting({ title: defaultTitle }),
+      autoTitle,
+      generate: async () => ({ ...summary, title: '  登录页/注册页评审  ' }),
+    })
+    t.folder.ready = false
+    let idle = t.onIdle()
+    await t.queue.enqueue(MEETING_ID, { auto: true })
+    await idle
+    expect(await t.job()).toMatchObject({ state: 'waitingFolder' })
+    const title = '登录页/注册页评审'
+    expect(t.source.meeting()).toMatchObject({ title, status: 'processing' })
+    expect(await t.work.json(`${MEETING_ID}/summary.json`)).toMatchObject({ title })
+
+    t.folder.ready = true
+    idle = t.onIdle()
+    await t.queue.onFolderAuthorized()
+    await idle
+    const dir = '2026-09-28_1030_登录页 注册页评审'
+    expect(await t.job()).toMatchObject({ state: 'done', folderDir: dir })
+    expect(await t.folder.json(`${dir}/meeting.json`)).toMatchObject({ title })
+    expect(await t.folder.json(`${dir}/summary.json`)).toMatchObject({ title })
+    expect(await t.folder.text(`${dir}/summary.md`)).toContain(`# ${title}\n`)
+    expect(t.source.meeting()?.title).toBe(title)
+    expect(t.llm.generateObject).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { initial: defaultTitle, autoTitle, expected: '登录页需求评审' },
+    { initial: defaultTitle, autoTitle: undefined, expected: defaultTitle },
+    { initial: '我的评审', autoTitle, expected: '我的评审' },
+  ])('writes $initial as $expected', async ({ initial, autoTitle, expected }) => {
+    const t = setup({
+      meeting: meeting({ title: initial }),
+      autoTitle,
+      generate: async () => ({ ...summary, title: '登录页需求评审' }),
+    })
+    const idle = t.onIdle()
+    await t.queue.enqueue(MEETING_ID)
+    await idle
+    const dir = `2026-09-28_1030_${expected}`
+    expect(await t.job()).toMatchObject({ state: 'done', folderDir: dir })
+    expect(await t.folder.json(`${dir}/meeting.json`)).toMatchObject({ title: expected })
+    expect(await t.folder.text(`${dir}/summary.md`)).toContain(`# ${expected}\n`)
+    expect(t.source.meeting()?.title).toBe(expected)
+  })
+
+  it.each([summary, { ...summary, title: ' \n ' }])(
+    'omits a missing or blank title and keeps the original name (case %#)',
+    async (result) => {
+      const t = setup({ autoTitle: () => true, generate: async () => result })
+      const idle = t.onIdle()
+      await t.queue.enqueue(MEETING_ID)
+      await idle
+      expect(await t.job()).toMatchObject({ state: 'done', folderDir: DIR })
+      expect(await t.work.json(`${MEETING_ID}/summary.json`)).not.toHaveProperty('title')
+      expect(await t.folder.json(`${DIR}/summary.json`)).not.toHaveProperty('title')
+      expect(t.source.meeting()?.title).toBe('需求评审')
+    },
+  )
+})
+
 describe('ProcessingQueue', () => {
+  it('does not publish another completion when an earlier progress write resolves late', async () => {
+    const t = setup()
+    const put = t.jobs.put.bind(t.jobs)
+    let release!: () => void
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    vi.spyOn(t.jobs, 'put').mockImplementation(async (job) => {
+      await put(job)
+      if (job.step === 'write' && job.state === 'running' && job.progress !== undefined) {
+        await delayed
+      }
+    })
+    const completed = vi.fn()
+    const queue = new ProcessingQueue({
+      ...t.deps,
+      onChange(job) {
+        if (job.state === 'done') {
+          completed()
+          release()
+        }
+      },
+    })
+    const idle = t.onIdle()
+    await queue.enqueue(MEETING_ID)
+    await idle
+    expect(completed).toHaveBeenCalledOnce()
+  })
+
   it('does not enqueue archived OPFS data or mutate its failed job', async () => {
     const t = setup({ meeting: meeting({ archived: true, status: 'failed' }) })
     expect(await t.queue.enqueue(MEETING_ID)).toEqual({ queued: false, reason: 'archived' })
@@ -394,7 +1018,11 @@ describe('ProcessingQueue', () => {
   })
 
   it('keeps the transcript when no LLM is configured and adds the summary later', async () => {
-    const t = setup({ services: { llm: { ok: false, issue: 'notConfigured' } } })
+    const t = setup({
+      services: { llm: { ok: false, issue: 'notConfigured' } },
+      autoTitle: () => true,
+      generate: async () => ({ ...summary, title: '补生成的标题' }),
+    })
     let idle = t.onIdle()
     await t.queue.enqueue(MEETING_ID, { auto: true })
     await idle
@@ -434,6 +1062,9 @@ describe('ProcessingQueue', () => {
       `${DIR}/meeting.json`,
     ])
     expect(await t.folder.json(`${DIR}/transcript.json`)).toEqual(editedTranscript)
+    expect(await t.folder.json(`${DIR}/meeting.json`)).toMatchObject({ title: '用户新标题' })
+    expect(await t.folder.text(`${DIR}/summary.md`)).toContain('# 用户新标题\n')
+    expect(t.source.meeting()?.title).toBe('用户新标题')
     const request = vi.mocked(t.llm.generateObject).mock.calls[0]![0]
     expect(request.prompt).toContain('用户修改后的逐字稿')
     expect(request.prompt).toContain('用户新标题')
