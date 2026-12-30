@@ -1,6 +1,6 @@
 import { migrateMeeting, summaryLocale, type Meeting, type StorageAdapter } from '@huilu/core'
 import { createTranslator } from '@huilu/i18n/translator'
-import type { Continuations } from '@huilu/pipeline'
+import { ContinuationCommitUncertainError, type Continuations } from '@huilu/pipeline'
 import { inspectMedia, joinMedia, sliceAudio } from '@huilu/pipeline/join-mediabunny'
 import {
   extensionForMime,
@@ -11,9 +11,10 @@ import {
   type TrackName,
 } from '@huilu/recorder'
 import { withMeetingLock } from '@huilu/storage'
+import { ZodError } from 'zod'
 import type { Continuation } from '../../shared/recording'
 
-type Folder = Pick<StorageAdapter, 'readFile'>
+type Folder = Pick<StorageAdapter, 'readFile' | 'snapshot'>
 type Destination = NonNullable<RecordingManifest['continues']>
 
 const JOIN_TOLERANCE_SECONDS = 0.5
@@ -61,6 +62,7 @@ export async function prepareContinuation(
 ): Promise<Pick<RecordingOptions, 'title' | 'language' | 'continues' | 'quality' | 'match'>> {
   const { id, folderDir } = target
   try {
+    if (folderDir && folder.snapshot) folder = await folder.snapshot()
     const meeting = folderDir
       ? migrateMeeting(
           JSON.parse(await (await folder.readFile(`${folderDir}/meeting.json`))!.text()),
@@ -126,11 +128,15 @@ export function createContinuations(
   return {
     changed: events.changed,
     async committed(id, partId) {
-      const manifest = await (await store.open(id))?.readManifest()
+      const manifest = await (
+        await store.open(id, { strict: true })
+      )?.readManifest({ strict: true })
       return !!manifest?.parts?.some((part) => part.id === partId)
     },
     async pending(id) {
-      const manifest = await (await store.open(id))?.readManifest()
+      const manifest = await (
+        await store.open(id, { strict: true })
+      )?.readManifest({ strict: true })
       const merged = new Set(manifest?.parts?.map((part) => part.id))
       const pending: string[] = []
       for (const part of await stoppedContinuations(store, id)) {
@@ -152,30 +158,77 @@ export function createContinuations(
       const slice = await sliceAudio(blob, fromMs / 1000)
       return { blob: slice.blob, startMs: Math.round(slice.startSeconds * 1000) }
     },
-    async join(meeting, partId, { folderDir, signal, onProgress }) {
+    async join(meeting, partId, { folderDir, folder: sourceFolder = folder, signal, onProgress }) {
       const partDir = await store.open(partId)
       const part = await partDir?.readManifest()
       if (!part || part.continues?.id !== meeting.id || part.mode !== meeting.mode) {
         throw new Error('Unexpected continuation')
       }
-      const original = await store.open(meeting.id)
-      const previous = await original?.readManifest()
-      const previousMeeting = await original?.readMeeting()
+      const original = await store.open(meeting.id, { strict: true })
+      const previous = await original?.readManifest({ strict: true })
+      const previousMeeting = await original?.readMeeting({ strict: true })
       const dir = original ?? (await store.create(meeting.id))
       const names: TrackName[] = meeting.mode === 'video' ? ['audio', 'video'] : ['audio']
       const tracks: RecordingManifest['tracks'] = {}
-      const staged: string[] = []
+      // 崩溃重试可能在写第二条轨道前就失败，两次尝试共用同一组暂存目录。
+      const staged = names.map((name) => `${name}-${partId}`)
       let video = meeting.media?.video
       let startMs = 0,
         durationMs = 0
       async function discardStaged() {
-        if (!original) return store.remove(meeting.id).catch(logCleanup)
-        for (const name of staged) await dir.removeTrack(name).catch(logCleanup)
+        try {
+          for await (const [name, entry] of dir.handle.entries()) {
+            if (entry.kind === 'directory' && staged.includes(name))
+              await dir.removeTrack(name).catch(logCleanup)
+          }
+          if (!previous && !previousMeeting && (await dir.handle.entries().next()).done)
+            await store.remove(meeting.id)
+        } catch (error) {
+          logCleanup(error)
+        }
+      }
+
+      async function removeMetadata(name: 'meeting.json' | 'manifest.json') {
+        try {
+          await dir.handle.removeEntry(name)
+        } catch (error) {
+          if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error
+        }
+      }
+
+      async function confirmCommitOrRollback(): Promise<'committed' | 'restored'> {
+        try {
+          // close 已成功但随后的回读校验可能失败。以磁盘上的切换凭据为准。
+          const current = await dir.readManifest({ strict: true }).catch((error: unknown) => {
+            // 仅本次提交还握有旧版本。读到了损坏内容可以回滚，读盘失败则无法判断。
+            if (error instanceof SyntaxError || error instanceof ZodError) return undefined
+            throw error
+          })
+          if (current?.parts?.some((part) => part.id === partId)) return 'committed'
+          if (!previous && current) throw new Error('Unexpected recording manifest')
+
+          if (previousMeeting) await dir.writeMeeting(previousMeeting)
+          else await removeMetadata('meeting.json')
+          if (previous) await dir.writeManifest(previous)
+          else await removeMetadata('manifest.json')
+          const restored = await dir.readManifest({ strict: true })
+          if (JSON.stringify(restored) !== JSON.stringify(previous))
+            throw new Error('Recording manifest was not restored')
+          const restoredMeeting = await dir.readMeeting({ strict: true })
+          if (JSON.stringify(restoredMeeting) !== JSON.stringify(previousMeeting))
+            throw new Error('Meeting metadata was not restored')
+          return 'restored'
+        } catch (cause) {
+          // 两组媒体都可能仍被引用。保留续录段和队列检查点，重启时再核对。
+          throw new ContinuationCommitUncertainError('Cannot verify the continuation commit', {
+            cause,
+          })
+        }
       }
       try {
         for (const [index, name] of names.entries()) {
           signal.throwIfAborted()
-          const before = await readOriginal(store, folder, meeting, name, folderDir)
+          const before = await readOriginal(store, sourceFolder, meeting, name, folderDir)
           const after = await readLocal(partDir, part, name)
           const oldInfo = await inspectMedia(before)
           const newInfo = await inspectMedia(after)
@@ -183,8 +236,7 @@ export function createContinuations(
           if (!!oldInfo.video !== hasVideo || !!newInfo.video !== hasVideo)
             throw new Error('Missing track')
           // 重试复用同一暂存目录，崩溃后不遗留多份长视频。
-          const subdir = `${name}-${partId}`
-          staged.push(subdir)
+          const subdir = staged[index]!
           const { file, result } = await dir.writeStream(subdir, (writable) =>
             joinMedia([before, after], writable, {
               signal,
@@ -263,8 +315,7 @@ export function createContinuations(
               await dir.writeMeeting(updated)
               await dir.writeManifest(manifest)
             } catch (error) {
-              if (previousMeeting) await dir.writeMeeting(previousMeeting).catch(logCleanup)
-              if (previous) await dir.writeManifest(previous).catch(logCleanup)
+              if ((await confirmCommitOrRollback()) === 'committed') return
               await discardStaged()
               throw error
             }

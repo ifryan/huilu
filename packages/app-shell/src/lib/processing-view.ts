@@ -22,7 +22,7 @@ export type ProcessingView =
       kind: 'done'
       folderDir?: string
       summarySkipped?: SummarySkipReason
-      /** 纪要被跳过而大模型现在已就绪：可以补生成 */
+      /** 纪要被跳过或已失效，大模型就绪后可以补生成。 */
       canSummarize: boolean
     }
 
@@ -50,6 +50,7 @@ export function processingView(
   recording: Pick<LocalRecording, 'state' | 'transcribable' | 'processing'>,
   job: ProcessingJob | undefined,
   readiness: ProcessingReadiness | undefined,
+  summaryStale = false,
 ): ProcessingView {
   if (recording.state === 'damaged' || recording.state === 'unfinished') return { kind: 'none' }
   if (!recording.transcribable) return { kind: 'noAudio' }
@@ -89,9 +90,10 @@ export function processingView(
       return {
         kind: 'done',
         folderDir: job.folderDir,
-        summarySkipped: skipped,
+        summarySkipped: summaryStale && skipped === 'emptyTranscript' ? undefined : skipped,
         canSummarize:
-          skipped !== undefined && skipped !== 'emptyTranscript' && (readiness?.llm ?? false),
+          (summaryStale || (skipped !== undefined && skipped !== 'emptyTranscript')) &&
+          (readiness?.llm ?? false),
       }
     }
   }

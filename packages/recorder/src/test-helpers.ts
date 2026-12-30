@@ -50,6 +50,7 @@ class MemoryFileHandle {
   }
 
   async getFile() {
+    if (this.fs.readFault(this.name)) throw new DOMException('read failure', 'NotReadableError')
     return new File([this.file.data], this.name)
   }
 }
@@ -108,6 +109,7 @@ export class MemoryDirHandle {
 export class MemoryFs {
   readonly root = new MemoryDirHandle('', this)
   fault: (name: string) => WriteFault = () => undefined
+  readFault: (name: string) => boolean = () => false
 
   faultFor(name: string) {
     return this.fault(name)

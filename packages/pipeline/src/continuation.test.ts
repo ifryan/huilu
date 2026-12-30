@@ -44,10 +44,10 @@ describe('续录发言人', () => {
       ['0', 5900, 6400],
       ['1', 6500, 7000],
     )
-    const result = mergeContinuation(meeting, old, recent, 8000, 2000)
+    const result = mergeContinuation(meeting, old, recent, 8000, 2000, true)
     expect(result.segments.map((s) => s.speakerId)).toEqual(['a', '1', '0', '1', '0'])
     expect(result.segments[3]?.startMs).toBe(8000)
-    expect(mergeContinuation(meeting, result, recent, 8000, 2000)).toEqual(result)
+    expect(mergeContinuation(meeting, result, recent, 8000, 2000, true)).toEqual(result)
     expect(old.segments).toHaveLength(3)
   })
   it('长重叠优先，同一人只配一次，过滤不到一秒和不足一半的重叠', () => {
@@ -63,7 +63,7 @@ describe('续录发言人', () => {
       ['w', 8900, 9100],
     )
     expect(
-      mergeContinuation(meeting, old, recent, 8000, 0)
+      mergeContinuation(meeting, old, recent, 8000, 0, true)
         .segments.slice(2)
         .map((s) => s.speakerId),
     ).toEqual(['x', '0', 'z', 'w'])
@@ -72,7 +72,7 @@ describe('续录发言人', () => {
     const old = transcript(['0', 0, 1000], ['1', 1000, 2000])
     const recent = transcript(['1', 0, 500], ['2', 500, 800], ['1', 800, 1000])
     expect(
-      mergeContinuation(meeting, old, recent, 2000, 2000)
+      mergeContinuation(meeting, old, recent, 2000, 2000, true)
         .segments.slice(2)
         .map((s) => s.speakerId),
     ).toEqual(['3', '2', '3'])
@@ -84,7 +84,32 @@ describe('续录发言人', () => {
       transcript(['0', 0, 2000], ['0', 1500, 3000]),
       2000,
       1000,
+      false,
     )
     expect(result.segments.map((s) => s.speakerId)).toEqual(['a', '1'])
+  })
+  it.each([
+    { diarization: true, expected: '1' },
+    { diarization: false, expected: '0' },
+  ])(
+    '单人录音没有重叠时按服务能力分配编号，区分发言人=$diarization',
+    ({ diarization, expected }) => {
+      const solo = { ...meeting, speakers: [{ id: '0', name: '张三' }], speakerAliases: {} }
+      const old = transcript(['0', 0, 1000])
+      const from = 700_000
+      const start = sliceStartMs(from, diarization)
+      const recent = transcript(['0', from - start, from - start + 2000])
+      const result = mergeContinuation(solo, old, recent, from, start, diarization)
+      expect(result.segments.map((s) => s.speakerId)).toEqual(['0', expected])
+    },
+  )
+  it.each([
+    { overlap: 999, total: 1000, id: '2' },
+    { overlap: 1000, total: 2001, id: '2' },
+    { overlap: 1000, total: 2000, id: '0' },
+  ])('区分单人发言时重叠 $overlap / $total ms 仍须满足两个阈值', ({ overlap, total, id }) => {
+    const old = transcript(['0', 0, overlap])
+    const recent = transcript(['0', 0, total], ['0', 3000, 4000])
+    expect(mergeContinuation(meeting, old, recent, 3000, 0, true).segments[1]?.speakerId).toBe(id)
   })
 })

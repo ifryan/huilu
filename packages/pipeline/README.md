@@ -87,7 +87,7 @@ OPFS /recordings/<meetingId>/
   pieces/000.json ...             private per-slice retry cache
 
 <selected folder>/<local-date>_<HHmm>_<sanitized-title>[ (N)]/
-  .huilu-owner.json               ownership, pending write and Markdown fingerprint
+  .huilu-owner.json               ownership, pending write, summary validity and Markdown fingerprint
   audio.webm                     actual audio container extension may differ
   video.mp4                      optional; actual container extension may differ
   transcript.json
@@ -99,7 +99,8 @@ OPFS /recordings/<meetingId>/
 The collision suffix is appended to the directory name, for example `Title (2)`;
 it is not an additional directory level. `job.folderDir` records the chosen name.
 Resolve `meeting.id` to `folderDir`; do not reconstruct paths from a mutable title.
-Folder ownership is checked again on retry and after the selected root changes.
+Each processing attempt pins one folder handle for ownership checks, original
+media reads and all writes. A retry uses the current root and checks ownership again.
 The reservation prevents a second meeting from adopting a partial write. Unknown
 content is preserved in place and a different directory is chosen. The storage
 adapter proves an unowned directory empty by enumerating all entries, including
@@ -109,10 +110,12 @@ U-35 should prefer the authorized data folder for completed meetings and user
 edits. OPFS is the fallback for recordings and intermediate results that have not
 been written. Do not delete OPFS media or completed intermediate results as part
 of a retry. Ordinary retries preserve existing media in a committed folder regardless
-of size. They preserve valid JSON and completed Markdown edits. During a continuation,
-the desktop engine publishes the joined media and updates the raw transcript. Before
-replacing Markdown it backs up edited or unrecognized content to `summary.previous.md`
-or a numbered variant. On ordinary writes,
+of size. Before publishing an updated transcript, the desktop engine sets
+`summaryStale` in `.huilu-owner.json`. All hosts ignore the old summary until a
+replacement `summary.json` passes readback and the flag is cleared. Legacy meetings
+without the flag remain readable. Before either host replaces completed, nonempty
+Markdown with a missing or mismatched fingerprint, it backs up the original to
+`summary.previous.md` or the next free numbered variant. On ordinary writes,
 empty/malformed or journaled incomplete generated artifacts are repaired and new
 text writes are read back exactly before the final metadata commit. Markdown has
 no semantic schema, so completion uses the private journal (or legacy ready metadata

@@ -7,7 +7,13 @@ import { localeSetting } from './settings'
 import '../styles.css'
 
 export async function mount(node: ReactNode, bar = false) {
-  const client = new QueryClient()
+  // 录制和本地 IPC 在断网时也要立即执行，不能等联网后再重放操作。
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { networkMode: 'always' },
+      mutations: { networkMode: 'always' },
+    },
+  })
   const system = detectLocale(navigator.languages)
   const [locale] = await Promise.all([localeSetting.getValue(), connectDesktop(client, bar)])
   const i18n = await initI18n(locale ?? system)

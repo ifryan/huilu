@@ -108,6 +108,29 @@ describe('folder authority and atomic metadata editing', () => {
     expect(doc.warnings).toEqual(['transcript'])
     await expect(readMeetingDocument(store, 'a', 'foreign')).rejects.toThrow('foreignMeeting')
   })
+
+  it('honors a shared stale marker without requiring a journal or provider on legacy meetings', async () => {
+    const store = await fixture()
+    const summary = {
+      overview: 'Legacy notes',
+      keywords: [],
+      chapters: [],
+      speakerSummaries: [],
+      keyPoints: [],
+      actionItems: [],
+    }
+    await store.writeFile('a/summary.json', JSON.stringify(summary))
+    expect((await readMeetingDocument(store, 'a', 'a')).summary).toEqual(summary)
+    await store.writeFile('a/.huilu-owner.json', JSON.stringify({ id: 'a', summaryStale: true }))
+    const stale = await readMeetingDocument(store, 'a', 'a')
+    expect(stale.summary).toBeUndefined()
+    expect(stale.summaryStale).toBe(true)
+    expect(stale.warnings).toEqual([])
+    await store.writeFile('a/.huilu-owner.json', JSON.stringify({ id: 'a' }))
+    const restored = await readMeetingDocument(store, 'a', 'a')
+    expect(restored.summary).toEqual(summary)
+    expect(restored.summaryStale).toBeUndefined()
+  })
   it('serializes independent edits, rejects stale field writes, and preserves unknown fields', async () => {
     const store = await fixture()
     await Promise.all([

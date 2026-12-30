@@ -3,20 +3,21 @@ import type { Translate } from './menus'
 import type { RecorderService } from './recorder-service'
 
 export function handleQuit(
-  recorder: RecorderService,
+  recorder: Pick<RecorderService, 'status' | 'stop'>,
   translate: () => Translate,
   cleanup: () => void,
 ) {
-  let quitting = false
+  let stopping = false
+  let readyToQuit = false
   let confirming = false
 
   const finish = () => {
-    quitting = true
+    readyToQuit = true
     cleanup()
   }
   const saveAndQuit = async () => {
-    if (quitting) return
-    quitting = true
+    if (stopping || readyToQuit) return
+    stopping = true
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
@@ -27,7 +28,7 @@ export function handleQuit(
       ])
     } finally {
       clearTimeout(timer)
-      cleanup()
+      finish()
       app.quit()
     }
   }
@@ -47,7 +48,9 @@ export function handleQuit(
   }
 
   app.on('before-quit', (event) => {
-    if (quitting) return
+    if (readyToQuit) return
+    // 收尾期间的重复退出请求不能绕过同一次 15 秒等待。
+    if (stopping) return event.preventDefault()
     const { state } = recorder.status()
     if (state === 'idle') return finish()
     event.preventDefault()
@@ -55,7 +58,7 @@ export function handleQuit(
     else if (!confirming) void confirm()
   })
   const shutdown = (event?: Event) => {
-    if (recorder.status().state === 'idle') return
+    if (readyToQuit || (!stopping && recorder.status().state === 'idle')) return
     event?.preventDefault()
     void saveAndQuit()
   }

@@ -412,6 +412,79 @@ describe('RecorderService controls', () => {
 })
 
 describe('RecorderService windows', () => {
+  it('rejects an expired picker request before enumerating sources or updating the current session', async () => {
+    const { service, sources, engine, saveTarget } = setup()
+    const previous = await service.start({ target: windowTarget })
+    await service.stop()
+    engine.mockResolvedValueOnce(recording(0, { id: 'B', mode: 'video' }))
+    await service.start({ target: windowTarget })
+    service.videoEnded()
+    const before = service.status()
+    sources.mockClear()
+    engine.mockClear()
+    saveTarget.mockClear()
+    expect(await service.switchSource(screenTarget, previous.session!.id)).toBe(before)
+    expect(service.status()).toMatchObject({
+      session: { id: 'B' },
+      target: windowTarget,
+      sourceLost: true,
+    })
+    expect(sources).not.toHaveBeenCalled()
+    expect(engine).not.toHaveBeenCalled()
+    expect(saveTarget).not.toHaveBeenCalled()
+    await service.switchSource(screenTarget, 'B')
+    expect(engine).toHaveBeenCalledWith('switchSource', 'screen:2', 'B')
+    expect(service.status()).toMatchObject({ target: screenTarget, sourceLost: false })
+  })
+
+  it('ignores a source list that arrives after another recording has started', async () => {
+    const { service, sources, engine, saveTarget } = setup()
+    await service.start({ target: windowTarget })
+    const pending = Promise.withResolvers<SourceList>()
+    sources.mockReturnValueOnce(pending.promise)
+    const switching = service.switchSource(screenTarget)
+    await service.stop()
+    engine.mockResolvedValueOnce(recording(0, { id: 'B', mode: 'video' }))
+    await service.start({ target: windowTarget })
+    const before = service.status()
+    pending.resolve(list)
+    expect(await switching).toBe(before)
+    expect(service.status()).toMatchObject({ session: { id: 'B' }, target: windowTarget })
+    expect(engine.mock.calls.some(([name]) => name === 'switchSource')).toBe(false)
+    expect(saveTarget.mock.calls).toEqual([[windowTarget], [windowTarget]])
+  })
+
+  it.each(['success', 'error'])(
+    'ignores late switch %s from the previous recording',
+    async (result) => {
+      const { service, engine, saveTarget } = setup()
+      await service.start({ target: windowTarget })
+      const started = Promise.withResolvers<void>()
+      const response = Promise.withResolvers<void>()
+      engine.mockImplementationOnce(() => {
+        started.resolve()
+        return response.promise
+      })
+      const switching = service.switchSource(screenTarget)
+      await started.promise
+      expect(engine).toHaveBeenLastCalledWith('switchSource', 'screen:2', 'session')
+      await service.stop()
+      engine.mockResolvedValueOnce(recording(0, { id: 'B', mode: 'video' }))
+      await service.start({ target: windowTarget })
+      service.videoEnded()
+      const before = service.status()
+      if (result === 'success') response.resolve()
+      else response.reject(new Error('old request'))
+      expect(await switching).toBe(before)
+      expect(service.status()).toMatchObject({
+        session: { id: 'B' },
+        target: windowTarget,
+        sourceLost: true,
+      })
+      expect(saveTarget.mock.calls).toEqual([[windowTarget], [windowTarget]])
+    },
+  )
+
   it('keeps an ended track lost when the window reappears, until a successful switch', async () => {
     const { service, engine, windowIds } = setup({ microphone: false })
     await service.start({ target: windowTarget })
@@ -483,7 +556,7 @@ describe('RecorderService windows', () => {
     const success = await service.switchSource(next)
     expect(success).toMatchObject({ target: next, sourceLost: false, sourceName: '共享画面' })
     expect(success.error).toBeUndefined()
-    expect(engine).toHaveBeenLastCalledWith('switchSource', next.sourceId)
+    expect(engine).toHaveBeenLastCalledWith('switchSource', next.sourceId, 'session')
     expect(saveTarget).toHaveBeenLastCalledWith(next)
     await vi.advanceTimersByTimeAsync(10_000)
     expect(service.status().sourceLost).toBe(false)

@@ -57,6 +57,10 @@ export class LocalFolderStorageAdapter extends DirectoryStorageAdapter {
     return (await this.status()).permission === 'granted'
   }
 
+  async snapshot(): Promise<LocalFolderStorageAdapter> {
+    return LocalFolderStorageAdapter.forHandle(await this.root())
+  }
+
   /**
    * 弹出文件夹选择器并保存句柄。用户取消时返回 undefined。
    * 首次选择得到的是本次会话权限；浏览器重启后需要 requestPermission 一次，届时才会出现「每次访问时都允许」。
@@ -85,7 +89,7 @@ export class LocalFolderStorageAdapter extends DirectoryStorageAdapter {
     await this.store.clear()
   }
 
-  protected async root(): Promise<FileSystemDirectoryHandle> {
+  protected async root(): Promise<FolderHandle> {
     const handle = await this.store.get()
     if (!handle) throw new FolderNotReadyError('unset')
     const permission = await handle.queryPermission(READWRITE)

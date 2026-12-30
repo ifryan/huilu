@@ -17,6 +17,8 @@ export interface MeetingDocument {
   meeting: Meeting
   transcript?: Transcript
   summary?: Summary
+  /** 共享目录中的逐字稿已更新，其他宿主的本机任务可能仍显示纪要完成。 */
+  summaryStale?: boolean
   warnings: ('transcript' | 'summary')[]
 }
 
@@ -51,7 +53,7 @@ export async function scanMeetings(adapter: StorageAdapter): Promise<MeetingEntr
 }
 
 export async function readMeetingDocument(
-  adapter: StorageAdapter,
+  adapter: Pick<StorageAdapter, 'readFile' | 'isReady'>,
   dir: string,
   id: string,
 ): Promise<MeetingDocument> {
@@ -62,6 +64,14 @@ export async function readMeetingDocument(
   const result: MeetingDocument = { meeting, warnings: [] }
   for (const kind of ['transcript', 'summary'] as const) {
     try {
+      if (kind === 'summary') {
+        // 桌面续录后，其他宿主没有对应的本机任务。旧版会议可以没有归属记录。
+        const owner = await adapter.readFile(`${dir}/.huilu-owner.json`)
+        if (owner && JSON.parse(await owner.text())?.summaryStale === true) {
+          result.summaryStale = true
+          continue
+        }
+      }
       const file = await adapter.readFile(`${dir}/${kind}.json`)
       if (!file) continue
       const data: unknown = JSON.parse(await file.text())

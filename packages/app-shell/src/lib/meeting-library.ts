@@ -186,7 +186,7 @@ export async function loadResult(id: string): Promise<ResultDocument> {
   if (item?.folder?.issue === 'duplicate') throw new Error('duplicateMeeting')
   const job = await jobs.get(id)
   const pendingContinuation = item?.pendingContinuation || !!job?.merge
-  // 续录的逐字稿已变时，旧纪要仍在磁盘上等备份，不能当作全文纪要展示或导出。
+  // 本机未完成的续录和没有失效标记的旧版数据仍需参考任务状态。
   const hideOldSummary =
     job?.append?.transcribed && (job.folderCommitted || job.summary?.state !== 'done')
   if (item?.folder || job?.folderCommitted || job?.state === 'done') {
@@ -197,9 +197,11 @@ export async function loadResult(id: string): Promise<ResultDocument> {
     // Never silently substitute stale intermediate text for a missing/corrupt final record.
     const dir = item?.folder?.dir ?? job?.folderDir
     if (!dir) throw new Error('missingMeeting')
+    const document = await readMeetingDocument(folder, dir, id)
     return {
-      ...(await readMeetingDocument(folder, dir, id)),
-      ...(hideOldSummary && { summary: undefined }),
+      ...document,
+      // 另一宿主可能已经补完纪要，本机任务无法反映这次提交。
+      ...(hideOldSummary && !document.meeting.providers.llm && { summary: undefined }),
       pendingContinuation,
       dir,
       source: 'folder',

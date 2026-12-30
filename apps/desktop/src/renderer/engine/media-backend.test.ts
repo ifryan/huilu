@@ -59,6 +59,44 @@ afterEach(() => {
 })
 
 describe('desktop video source lifetime', () => {
+  it('releases a pending switch on stop and discards its track after a new recording starts', async () => {
+    const { devices } = setupMedia()
+    const opening = Promise.withResolvers<void>()
+    const delayed = Promise.withResolvers<Stream>()
+    const late = new Track('video')
+    const current = new Track('video')
+    devices.getDisplayMedia
+      .mockResolvedValueOnce(new Stream([new Track('video')]))
+      .mockImplementationOnce(() => {
+        opening.resolve()
+        return delayed.promise
+      })
+      .mockResolvedValueOnce(new Stream([current]))
+    const backend = createDesktopMediaBackend(vi.fn())
+    const request = {
+      mode: 'video',
+      source: 'window',
+      streamId: 'window:1',
+      quality: DEFAULT_VIDEO_QUALITY,
+      sourceAudio: false,
+      microphone: { enabled: false },
+    } as const
+    const first = await backend.capture(request)
+    const switching = backend.switchSource('window:2')
+    await opening.promise
+    first.stop()
+    const second = await backend.capture({ ...request, streamId: 'window:3' })
+    const ended = vi.fn()
+    second.onEnded(ended)
+    delayed.resolve(new Stream([late]))
+    await expect(switching).rejects.toThrow('Video recording has stopped')
+    expect(late.stop).toHaveBeenCalledOnce()
+    expect(current.stop).not.toHaveBeenCalled()
+    current.end()
+    expect(ended).toHaveBeenCalledOnce()
+    second.stop()
+  })
+
   it('matches the original AAC rate and canvas and keeps both when switching', async () => {
     const match = { sampleRate: 24000, video: { width: 900, height: 500 } }
     const { media, contexts, backend } = await capture(true, true, match)

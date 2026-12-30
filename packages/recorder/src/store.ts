@@ -61,10 +61,21 @@ export async function writeVerified(
   }
 }
 
-async function readText(dir: FileSystemDirectoryHandle, name: string): Promise<string | undefined> {
+/** 续录决定能否删除暂存文件时，不能把读盘失败当作文件不存在。 */
+type ReadOptions = { strict?: boolean }
+const missing = (error: unknown) => error instanceof DOMException && error.name === 'NotFoundError'
+
+async function readText(
+  dir: FileSystemDirectoryHandle,
+  name: string,
+  { strict }: ReadOptions,
+): Promise<string | undefined> {
+  let handle: FileSystemFileHandle | undefined
   try {
-    return await (await (await dir.getFileHandle(name)).getFile()).text()
-  } catch {
+    handle = await dir.getFileHandle(name)
+    return await (await handle.getFile()).text()
+  } catch (error) {
+    if (strict && (handle || !missing(error))) throw error
     return undefined
   }
 }
@@ -128,12 +139,13 @@ export class RecordingDir implements RecordingDirSink {
     await writeVerified(this.handle, MANIFEST, JSON.stringify(manifest))
   }
 
-  async readManifest(): Promise<RecordingManifest | undefined> {
-    const text = await readText(this.handle, MANIFEST)
+  async readManifest(options: ReadOptions = {}): Promise<RecordingManifest | undefined> {
+    const text = await readText(this.handle, MANIFEST, options)
     if (text === undefined) return undefined
     try {
       return RecordingManifest.parse(JSON.parse(text))
-    } catch {
+    } catch (error) {
+      if (options.strict) throw error
       return undefined
     }
   }
@@ -142,8 +154,8 @@ export class RecordingDir implements RecordingDirSink {
     await writeVerified(this.handle, MEETING, JSON.stringify(Meeting.parse(meeting), null, 2))
   }
 
-  async readMeeting(): Promise<Meeting | undefined> {
-    const text = await readText(this.handle, MEETING)
+  async readMeeting(options: ReadOptions = {}): Promise<Meeting | undefined> {
+    const text = await readText(this.handle, MEETING, options)
     return text === undefined ? undefined : migrateMeeting(JSON.parse(text))
   }
 
@@ -199,10 +211,11 @@ export class RecordingStore implements RecordingSink {
     return new RecordingDir(id, handle)
   }
 
-  async open(id: string): Promise<RecordingDir | undefined> {
+  async open(id: string, { strict }: ReadOptions = {}): Promise<RecordingDir | undefined> {
     try {
       return new RecordingDir(id, await (await this.#recordings()).getDirectoryHandle(id))
-    } catch {
+    } catch (error) {
+      if (strict && !missing(error)) throw error
       return undefined
     }
   }

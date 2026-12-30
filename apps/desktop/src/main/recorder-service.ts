@@ -211,18 +211,20 @@ export class RecorderService {
     this.#set({ sourceLost: true })
   }
 
-  async switchSource(target: VideoTarget) {
-    if (!this.#canControl() || this.#status.target.kind === 'audio') return this.#status
+  async switchSource(target: VideoTarget, sessionId = this.#status.session?.id) {
+    const current = () => this.#canControl() && this.#status.session?.id === sessionId
+    if (!sessionId || !current() || this.#status.target.kind === 'audio') return this.#status
     let screenDenied = false
     try {
       const selection = await this.#resolve(target)
+      if (!current()) return this.#status
       const { resolved } = selection
       if (!('sourceId' in resolved)) {
         return this.#set({ error: 'CaptureFailedError: Window no longer available' })
       }
       screenDenied = selection.screenDenied
-      await this.deps.engine('switchSource', resolved.sourceId)
-      if (!this.#canControl()) return this.#status
+      await this.deps.engine('switchSource', resolved.sourceId, sessionId)
+      if (!current()) return this.#status
       this.#videoEnded = false
       return this.#set({
         target: resolved.target,
@@ -231,7 +233,7 @@ export class RecorderService {
         error: this.#remember(resolved.target),
       })
     } catch (error) {
-      if (!this.#canControl()) return this.#status
+      if (!current()) return this.#status
       return this.#set({ error: captureError(error, screenDenied) })
     }
   }

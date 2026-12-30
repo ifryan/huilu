@@ -26,7 +26,7 @@ export interface EngineCommands {
   pause(): RecorderStatus
   resume(): RecorderStatus
   stop(): RecorderStatus
-  switchSource(sourceId: string): void
+  switchSource(sourceId: string, sessionId: string): void
   probeAudio(): boolean
   process(meetingId: string): EnqueueResult
   listUnfinished(): UnfinishedRecording[]
@@ -45,6 +45,7 @@ export type ProcessingResult = {
   title: string
   notice?: 'ready' | 'transcript' | 'failed' | 'detached'
 }
+export type SwitchSourceRequest = { target: VideoTarget; sessionId: string }
 
 export interface Requests {
   'settings.get'(key: SettingKey): Settings[SettingKey]
@@ -63,7 +64,7 @@ export interface Requests {
   'recorder.resume'(): DesktopStatus
   'recorder.requestStop'(): DesktopStatus
   'recorder.keepRecording'(): void
-  'recorder.switchSource'(target: VideoTarget): DesktopStatus
+  'recorder.switchSource'(request: SwitchSourceRequest): DesktopStatus
   'recorder.dismissError'(): void
   'bar.hide'(): void
   'bar.resize'(width: number, height: number): void

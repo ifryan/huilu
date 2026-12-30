@@ -163,6 +163,22 @@ describe('LocalFolderStorageAdapter', () => {
     expect(await adapter.status()).toEqual({ permission: 'unset' })
     expect(await adapter.isReady()).toBe(false)
     await expect(adapter.writeFile('a.txt', 'x')).rejects.toBeInstanceOf(FolderNotReadyError)
+    await expect(adapter.snapshot()).rejects.toMatchObject({ permission: 'unset' })
+  })
+
+  it('pins a snapshot to the selected handle while still enforcing its permission', async () => {
+    const { adapter, folder, store } = localFolder()
+    await adapter.pick()
+    const fixed = await adapter.snapshot()
+    await store.set(new MemoryDirectoryHandle('other').asFolder())
+    await fixed.writeFile('m1/meeting.json', '{}')
+    expect(await fixed.listMeetingDirs()).toEqual(['m1'])
+    expect(await adapter.listMeetingDirs()).toEqual([])
+    folder.permission = 'denied'
+    await expect(fixed.snapshot()).rejects.toMatchObject({ permission: 'denied' })
+    await expect(fixed.writeFile('m1/meeting.json', 'x')).rejects.toBeInstanceOf(
+      FolderNotReadyError,
+    )
   })
 
   it('persists the picked folder and becomes ready', async () => {

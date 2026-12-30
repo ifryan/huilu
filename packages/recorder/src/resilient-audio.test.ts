@@ -442,6 +442,107 @@ describe('openResilientAudio', () => {
     expect(next.stop).toHaveBeenCalledOnce()
   })
 
+  it('lets an optional input start late but retries if its own device deadline expires', async () => {
+    const microphone = input('microphone')
+    const pending = pendingStream()
+    const replacement = new Track()
+    microphone.open.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(stream(replacement))
+    const opening = open([microphone], [10], { optional: 5, microphone: 50 })
+    await vi.advanceTimersByTimeAsync(5)
+    const audio = await opening
+    expect(audio.inputStatus('microphone')?.state).toBe('pending')
+    await vi.advanceTimersByTimeAsync(45)
+    expect(microphone.open.mock.calls[0]![0]?.aborted).toBe(true)
+    expect(audio.inputStatus('microphone')?.state).toBe('disconnected')
+    await vi.advanceTimersByTimeAsync(10)
+    const late = new Track()
+    pending.grant(stream(late))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(late.stop).toHaveBeenCalledOnce()
+    expect(replacement.stop).not.toHaveBeenCalled()
+    expect(audio.inputStatus('microphone')?.state).toBe('live')
+    audio.stop()
+  })
+
+  it('switches devices while the first optional microphone request is still pending', async () => {
+    const microphone = input('microphone')
+    const bluetooth = pendingStream()
+    const builtin = new Track()
+    microphone.open.mockReturnValueOnce(bluetooth.promise).mockResolvedValueOnce(stream(builtin))
+    const audio = await open([microphone], [10], { optional: 0 })
+    const oldSignal = microphone.open.mock.calls[0]![0]!
+    await audio.reopen('microphone')
+    expect(oldSignal.aborted).toBe(true)
+    expect(microphone.open.mock.calls[1]![0]?.aborted).toBe(false)
+    const late = new Track()
+    bluetooth.grant(stream(late))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(late.stop).toHaveBeenCalledOnce()
+    expect(builtin.stop).not.toHaveBeenCalled()
+    expect(context.sources.map((source) => source.stream.getAudioTracks())).toEqual([[builtin]])
+    expect(audio.inputStatus('microphone')).toEqual({ state: 'live', connectedOnce: true })
+    audio.stop()
+  })
+
+  it('times out each reconnect independently and releases streams arriving after the retry', async () => {
+    const microphone = input('microphone')
+    const old = new Track()
+    const replacement = new Track()
+    const bluetooth = pendingStream()
+    const retry = pendingStream()
+    microphone.open
+      .mockResolvedValueOnce(stream(old))
+      .mockReturnValueOnce(bluetooth.promise)
+      .mockReturnValueOnce(retry.promise)
+      .mockResolvedValueOnce(stream(replacement))
+    const audio = await open([microphone], [10], { microphone: 50 })
+    const reopening = audio.reopen('microphone')
+    old.end()
+    await vi.advanceTimersByTimeAsync(50)
+    await reopening
+    expect(microphone.open.mock.calls[1]![0]?.aborted).toBe(true)
+    expect(audio.missing()).toEqual(['microphone'])
+    await vi.advanceTimersByTimeAsync(10)
+    expect(microphone.open.mock.calls[2]![0]?.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(60)
+    expect(microphone.open.mock.calls[2]![0]?.aborted).toBe(true)
+    expect(audio.missing()).toEqual([])
+    const late = [new Track(), new Track()]
+    bluetooth.grant(stream(late[0]!))
+    retry.grant(stream(late[1]!))
+    await vi.advanceTimersByTimeAsync(100)
+    for (const track of late) expect(track.stop).toHaveBeenCalledOnce()
+    expect(context.sources).toHaveLength(2)
+    expect(replacement.stop).not.toHaveBeenCalled()
+    expect(microphone.open).toHaveBeenCalledTimes(4)
+    audio.stop()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('settles a superseded reopen immediately and ignores its late permission error', async () => {
+    const microphone = input('microphone')
+    const current = new Track()
+    const replacement = new Track()
+    let reject!: (error: Error) => void
+    const hung = new Promise<MediaStream>((_, fail) => {
+      reject = fail
+    })
+    microphone.open
+      .mockResolvedValueOnce(stream(current))
+      .mockReturnValueOnce(hung)
+      .mockResolvedValueOnce(stream(replacement))
+    const audio = await open([microphone])
+    const pending = audio.reopen('microphone')
+    await audio.reopen('microphone')
+    await pending
+    reject(new DOMException('denied', 'NotAllowedError'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(current.stop).toHaveBeenCalledOnce()
+    expect(replacement.stop).not.toHaveBeenCalled()
+    expect(audio.inputStatus('microphone')).toEqual({ state: 'live', connectedOnce: true })
+    audio.stop()
+  })
+
   it('cancels the pending retry when devicechange reconnects an input first', async () => {
     const microphone = input('microphone')
     const old = new Track()

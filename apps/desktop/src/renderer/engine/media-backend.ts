@@ -15,14 +15,16 @@ import type { CaptureGrant } from '../../shared/recording'
 import { waitForMediaReady, WARMUP_TIMEOUT_MS } from './media-ready'
 
 export function createDesktopMediaBackend(onVideoEnded: (hasAudio: boolean) => void) {
-  let video: VideoCapture | undefined
+  let activeVideo: VideoCapture | undefined
 
   async function capture(request: CaptureRequest): Promise<CapturedMedia> {
     const audio = await openAudio(request)
     const hasAudio = !!audio.transcriptAudioTrack
+    let video: VideoCapture | undefined
     try {
       if (request.mode === 'video') {
         video = await openVideo(request, hasAudio ? audio.clockMs : undefined)
+        activeVideo = video
       }
       return {
         ready: video?.ready,
@@ -57,6 +59,7 @@ export function createDesktopMediaBackend(onVideoEnded: (hasAudio: boolean) => v
     }
 
     function stop() {
+      if (activeVideo === video) activeVideo = undefined
       video?.stop()
       video = undefined
       audio.stop()
@@ -67,6 +70,7 @@ export function createDesktopMediaBackend(onVideoEnded: (hasAudio: boolean) => v
     ...browserMediaBackend,
     capture,
     async switchSource(sourceId: string) {
+      const video = activeVideo
       if (!video) throw new Error('No video recording in progress')
       await video.replace(sourceId)
     },
@@ -228,6 +232,7 @@ async function openVideo(
 ): Promise<VideoCapture> {
   const box = videoDimensions(quality)
   const fps = match?.video?.fps ?? quality.fps
+  const lifetime = new AbortController()
   let source = await openTrack(sourceId)
   // 首帧定尺寸和预热共用两秒，避免画面一直不来时先等三秒再等两秒。
   const deadline = performance.now() + WARMUP_TIMEOUT_MS
@@ -238,7 +243,6 @@ async function openVideo(
     !!match?.video,
   )
   let ended: (() => void) | undefined
-  let stopped = false
   return {
     fps: source.getSettings().frameRate ?? fps,
     stable,
@@ -250,7 +254,7 @@ async function openVideo(
     },
     async replace(id) {
       const next = await openTrack(id)
-      if (stopped) {
+      if (lifetime.signal.aborted) {
         next.stop()
         throw new Error('Video recording has stopped')
       }
@@ -262,7 +266,8 @@ async function openVideo(
       source = next
     },
     stop() {
-      stopped = true
+      // 换源尚在取流时也要释放取流队列，让下一场录制可以开始。
+      lifetime.abort()
       if (ended) source.removeEventListener('ended', ended)
       stable.stop()
     },
@@ -279,6 +284,7 @@ async function openVideo(
         },
         audio: false,
       },
+      lifetime.signal,
     )
     const track = stream.getVideoTracks()[0]
     if (!track || track.readyState !== 'live') {

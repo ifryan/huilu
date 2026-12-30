@@ -66,8 +66,13 @@ async function execute(command: EngineCommand) {
       publish()
       return stopping
     }
-    case 'switchSource':
-      return media.switchSource(command.args[0])
+    case 'switchSource': {
+      const [sourceId, sessionId] = command.args
+      const { state, session } = controller.status()
+      if (session?.id !== sessionId || (state !== 'recording' && state !== 'paused'))
+        throw new Error('Video recording has stopped')
+      return media.switchSource(sourceId)
+    }
     case 'probeAudio':
       return probeAudio()
     case 'process':

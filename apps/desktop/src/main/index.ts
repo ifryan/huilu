@@ -167,7 +167,7 @@ async function start() {
       'recorder.resume': () => recorder.resume(),
       'recorder.requestStop': () => recorder.requestStop(),
       'recorder.keepRecording': () => recorder.keepRecording(),
-      'recorder.switchSource': (target) => recorder.switchSource(target),
+      'recorder.switchSource': ({ target, sessionId }) => recorder.switchSource(target, sessionId),
       'recorder.dismissError': () => recorder.dismissError(),
       'bar.hide': () => recorder.hideBar(true),
       'bar.resize': (width, height) => bar.resize(width, height),

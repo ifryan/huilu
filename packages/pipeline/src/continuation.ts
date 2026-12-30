@@ -12,6 +12,7 @@ export function mergeContinuation(
   addition: Transcript,
   fromMs: number,
   startMs: number,
+  diarization: boolean,
 ): Transcript {
   const old = original.segments.filter((s) => s.startMs < fromMs)
   const incoming = mergeTranscripts(
@@ -19,7 +20,7 @@ export function mergeContinuation(
     addition.language,
   ).segments
   const fresh = incoming.filter((s) => (s.startMs + s.endMs) / 2 > fromMs)
-  const ids = matchSpeakers(meeting, old, incoming, fromMs, startMs)
+  const ids = matchSpeakers(meeting, old, incoming, fromMs, startMs, diarization)
   const used = new Set([
     ...meeting.speakers.map((s) => s.id),
     ...Object.keys(meeting.speakerAliases ?? {}),
@@ -53,11 +54,12 @@ function matchSpeakers(
   incoming: TranscriptSegment[],
   fromMs: number,
   startMs: number,
+  diarization: boolean,
 ) {
   const originalIds = new Set(old.map((s) => resolveSpeaker(meeting, s.speakerId)))
   const newIds = new Set(incoming.map((s) => s.speakerId))
   const matches = new Map<string, string>()
-  if (originalIds.size === 1 && newIds.size === 1) {
+  if (!diarization && originalIds.size === 1 && newIds.size === 1) {
     matches.set(incoming[0]!.speakerId, resolveSpeaker(meeting, old[0]!.speakerId))
     return matches
   }

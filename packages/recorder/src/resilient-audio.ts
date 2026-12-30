@@ -45,7 +45,7 @@ export class MicrophoneTimeoutError extends Error {
 interface Channel extends AudioInputStatus {
   input: AudioInput
   connection?: { analyser: AnalyserNode; close(): void }
-  opening?: Promise<void>
+  opening?: AbortController
   initialTimer?: ReturnType<typeof setTimeout>
   retry?: ReturnType<typeof setTimeout>
   attempts: number
@@ -71,7 +71,7 @@ export async function openResilientAudio(
   const ctx = deps.createContext?.(options) ?? new AudioContext(options)
   const retryMs = deps.retryMs ?? DEFAULT_RETRY_MS
   const timeouts = { ...INITIAL_TIMEOUT_MS, ...deps.initialTimeoutMs }
-  const controller = new AbortController()
+  let stopped = false
   const channels: Channel[] = inputs.map((input) => ({
     input,
     state: 'pending',
@@ -139,24 +139,16 @@ export async function openResilientAudio(
   }
 
   async function openInitial(channel: Channel) {
-    const { required, name } = channel.input
+    const { required } = channel.input
     const opening = open(channel, required)
-    const waitMs = required ? timeouts[name] : timeouts.optional
-    // 可选输入只限制开录前的等待时间。原请求继续，返回后仍接入同一个混音器。
-    if (!required && waitMs === 0) return
+    if (required) return opening
+    // 开录等待与单次取流的时限独立。可选输入在开录后仍能接入同一个混音器。
+    if (timeouts.optional === 0) return
     try {
       await Promise.race([
         opening,
-        new Promise<void>((resolve, reject) => {
-          channel.initialTimer = setTimeout(() => {
-            if (!required) resolve()
-            else
-              reject(
-                name === 'system'
-                  ? new SourceAudioUnavailableError()
-                  : new MicrophoneTimeoutError(),
-              )
-          }, waitMs)
+        new Promise<void>((resolve) => {
+          channel.initialTimer = setTimeout(resolve, timeouts.optional)
         }),
       ])
     } finally {
@@ -164,35 +156,49 @@ export async function openResilientAudio(
     }
   }
 
-  function open(channel: Channel, required = false) {
-    if (channel.opening) return channel.opening
+  async function open(channel: Channel, required = false) {
     clearTimeout(channel.retry)
+    // 设备变化时立即发起新请求。旧的 getUserMedia 可能完全不响应取消。
+    channel.opening?.abort()
+    const attempt = new AbortController()
+    channel.opening = attempt
+    const { name } = channel.input
+    const { signal } = attempt
     if (channel.state === 'denied') channel.state = 'pending'
-    channel.opening = connect(channel)
-      .catch((error: unknown) => {
-        if (!channel.connection) {
-          channel.state =
-            channel.input.name === 'microphone' &&
-            error instanceof Error &&
-            error.name === 'NotAllowedError'
-              ? 'denied'
-              : 'disconnected'
-        }
-        if (!required) return
-        if (channel.input.name === 'system') throw new SourceAudioUnavailableError()
-        throw error
-      })
-      .finally(() => {
+    const timeout = setTimeout(() => {
+      attempt.abort(
+        name === 'system' ? new SourceAudioUnavailableError() : new MicrophoneTimeoutError(),
+      )
+    }, timeouts[name])
+    const aborted = new Promise<never>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+    try {
+      await Promise.race([connect(channel, signal), aborted])
+    } catch (error) {
+      if (stopped || channel.opening !== attempt) return
+      if (!channel.connection) {
+        channel.state =
+          name === 'microphone' && error instanceof Error && error.name === 'NotAllowedError'
+            ? 'denied'
+            : 'disconnected'
+      }
+      if (!required) return
+      if (name === 'system') throw new SourceAudioUnavailableError()
+      throw error
+    } finally {
+      clearTimeout(timeout)
+      if (channel.opening === attempt) {
         channel.opening = undefined
         if (!required && channel.state === 'disconnected') retry(channel)
-      })
-    return channel.opening
+      }
+    }
   }
 
-  async function connect(channel: Channel) {
-    const stream = await channel.input.open(controller.signal)
+  async function connect(channel: Channel, signal: AbortSignal) {
+    const stream = await channel.input.open(signal)
     const release = () => stream.getTracks().forEach((t) => t.stop())
-    if (controller.signal.aborted) return release()
+    if (signal.aborted) return release()
     try {
       const tracks = stream.getAudioTracks()
       const live = tracks.find((t) => t.readyState === 'live')
@@ -234,14 +240,14 @@ export async function openResilientAudio(
   }
 
   function retry(channel: Channel) {
-    if (controller.signal.aborted || channel.opening) return
+    if (stopped || channel.opening) return
     const delay = retryMs[Math.min(channel.attempts++, retryMs.length - 1)] ?? 10_000
     channel.retry = setTimeout(() => void open(channel), delay)
   }
 
   async function reopen(name: AudioInputName) {
     const channel = channels.find((c) => c.input.name === name)
-    if (channel && !controller.signal.aborted) await open(channel)
+    if (channel && !stopped) await open(channel)
   }
 
   function missing() {
@@ -304,10 +310,11 @@ export async function openResilientAudio(
   }
 
   function stop() {
-    if (controller.signal.aborted) return
-    controller.abort()
+    if (stopped) return
+    stopped = true
     clearInterval(timer)
     for (const channel of channels) {
+      channel.opening?.abort()
       clearTimeout(channel.initialTimer)
       clearTimeout(channel.retry)
       channel.connection?.close()

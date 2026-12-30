@@ -1,7 +1,11 @@
+import { ContinuationCommitUncertainError } from '@huilu/pipeline'
 import * as mediaFiles from '@huilu/pipeline/join-mediabunny'
 import {
+  ChunkWriteError,
   RecordingStore,
+  listLocalRecordings,
   meetingFromManifest,
+  writeVerified,
   type RecordingManifest,
   type TrackName,
 } from '@huilu/recorder'
@@ -65,6 +69,16 @@ async function fixture() {
     return { meeting, dir, manifest }
   }
   return { fs, store, folder, files, events, parts, options, record, audio, video }
+}
+
+async function folderOnly() {
+  const t = await fixture()
+  const { meeting } = await t.record('parent')
+  await t.store.remove('parent')
+  await t.record('part')
+  t.files.set('old/audio.webm', t.audio)
+  t.files.set('old/video.mp4', t.video)
+  return { ...t, meeting, options: { ...t.options, folderDir: 'old' } }
 }
 
 describe('desktop continuations', () => {
@@ -229,25 +243,182 @@ describe('desktop continuations', () => {
     expect(t.events.detached).toHaveBeenCalledWith('part', 'part')
   })
 
-  it('rolls back meeting metadata if switching the manifest fails', async () => {
+  it('removes a folder-only staging directory after a crash and a failed retry', async () => {
+    const t = await folderOnly()
+    const { meeting, options } = t
+    await t.parts.join(meeting, 'part', options)
+    const staged = await t.store.open('parent')
+    expect(staged).toBeDefined()
+    expect(await staged?.readManifest()).toBeUndefined()
+    expect(await staged?.readMeeting()).toBeUndefined()
+    t.files.delete('old/video.mp4')
+    const restarted = createContinuations(t.store, t.folder, t.events)
+    await expect(restarted.join(meeting, 'part', options)).rejects.toThrow('Missing original media')
+    expect(await t.store.open('parent')).toBeUndefined()
+    expect((await listLocalRecordings(t.store)).map((r) => r.id)).toEqual(['part'])
+    expect(t.files.get('old/audio.webm')).toBe(t.audio)
+  })
+
+  it.each(['empty', 'throw'] as const)(
+    'restores absent metadata after a folder-only manifest write fails (%s)',
+    async (fault) => {
+      const t = await folderOnly()
+      const staged = await t.parts.join(t.meeting, 'part', t.options)
+      const dir = (await t.store.open('parent'))!
+      t.fs.fault = (name) => (name === 'manifest.json' ? fault : undefined)
+      await expect(staged.commit()).rejects.toBeInstanceOf(ChunkWriteError)
+      expect(await dir.readMeeting({ strict: true })).toBeUndefined()
+      expect(await dir.readManifest({ strict: true })).toBeUndefined()
+      expect(await t.store.open('parent')).toBeUndefined()
+      expect(await t.parts.pending('parent')).toEqual(['part'])
+    },
+  )
+
+  it.each(['meeting.json', 'manifest.json'])(
+    'verifies that %s was actually removed before discarding staged tracks',
+    async (residual) => {
+      const t = await folderOnly()
+      const staged = await t.parts.join(t.meeting, 'part', t.options)
+      const dir = (await t.store.open('parent'))!
+      const remove = dir.handle.removeEntry.bind(dir.handle)
+      vi.spyOn(dir.handle, 'removeEntry').mockImplementation(async (name, options) => {
+        if (name !== residual) await remove(name, options)
+      })
+      t.fs.fault = (name) => (name === 'manifest.json' ? 'empty' : undefined)
+      await expect(staged.commit()).rejects.toBeInstanceOf(ContinuationCommitUncertainError)
+      expect(await t.store.open('parent')).toBeDefined()
+      expect(await dir.scanChunks('audio', 'audio-part')).toHaveLength(1)
+      expect(await dir.scanChunks('video', 'video-part')).toHaveLength(1)
+      expect(await t.store.open('part')).toBeDefined()
+    },
+  )
+
+  it.each(['file', 'directory'])(
+    'keeps an unrelated %s when discarding a folder-only join',
+    async (kind) => {
+      const t = await folderOnly()
+      const dir = await t.store.create('parent')
+      if (kind === 'file') await writeVerified(dir.handle, 'transcript.json', 'original')
+      else await dir.handle.getDirectoryHandle('video-older', { create: true })
+      t.files.delete('old/video.mp4')
+      await expect(t.parts.join(t.meeting, 'part', t.options)).rejects.toThrow(
+        'Missing original media',
+      )
+      const retained = (await t.store.open('parent'))!
+      expect(await retained.scanChunks('audio', 'audio-part')).toEqual([])
+      if (kind === 'file') {
+        expect(await t.fs.root.read('recordings/parent/transcript.json')).toBe('original')
+      } else {
+        expect((await retained.handle.getDirectoryHandle('video-older')).kind).toBe('directory')
+      }
+    },
+  )
+
+  it('recognizes a committed manifest when the size check after close fails', async () => {
     const t = await fixture()
-    const { dir, meeting, manifest } = await t.record('parent')
+    const { meeting } = await t.record('parent')
     await t.record('part')
     const staged = await t.parts.join(meeting, 'part', t.options)
-    let failed = false
+    let reads = 0
+    t.fs.readFault = (name) => name === 'manifest.json' && ++reads === 1
+    await staged.commit()
+    const dir = (await t.store.open('parent'))!
+    expect(await dir.readManifest()).toMatchObject({ parts: [{ id: 'part', startMs: 180 }] })
+    expect((await dir.readMeeting())?.durationMs).toBe(360)
+    for (const name of ['audio', 'video'] as const) {
+      expect(await dir.scanChunks(name)).toEqual([])
+      expect(await dir.scanChunks(name, `${name}-part`)).toHaveLength(1)
+    }
+    expect(await t.parts.pending('parent')).toEqual([])
+    expect(t.events.detached).not.toHaveBeenCalled()
+  })
+
+  it.each(['readback', 'manifest rollback', 'meeting rollback'])(
+    'keeps both sets of media when %s fails',
+    async (failure) => {
+      const t = await fixture()
+      const { meeting } = await t.record('parent')
+      await t.record('part')
+      const staged = await t.parts.join(meeting, 'part', t.options)
+      if (failure === 'readback') {
+        t.fs.readFault = (name) => name === 'manifest.json'
+      } else {
+        let switching = false
+        t.fs.fault = (name) => {
+          if (name === 'manifest.json') {
+            switching = true
+            return 'throw'
+          }
+          if (switching && failure === 'meeting rollback' && name === 'meeting.json') return 'throw'
+        }
+      }
+      await expect(staged.commit()).rejects.toBeInstanceOf(ContinuationCommitUncertainError)
+      t.fs.readFault = () => false
+      const dir = (await t.store.open('parent'))!
+      expect(await t.parts.committed?.('parent', 'part')).toBe(failure === 'readback')
+      expect((await (await t.store.open('part'))?.readManifest())?.continues?.id).toBe('parent')
+      for (const name of ['audio', 'video'] as const) {
+        expect(await dir.scanChunks(name)).toHaveLength(1)
+        expect(await dir.scanChunks(name, `${name}-part`)).toHaveLength(1)
+      }
+      expect(t.events.detached).not.toHaveBeenCalled()
+    },
+  )
+
+  it('keeps the continuation and rejects a zero-byte manifest after a failed commit and rollback', async () => {
+    const t = await fixture()
+    const { dir, meeting } = await t.record('parent')
+    await t.record('part')
+    const staged = await t.parts.join(meeting, 'part', t.options)
+    let writes = 0
     t.fs.fault = (name) => {
-      if (name === 'manifest.json' && !failed) {
-        failed = true
+      if (name === 'manifest.json') {
+        writes++
         return 'empty'
       }
     }
-    await expect(staged.commit()).rejects.toThrow()
-    expect(await dir.readMeeting()).toEqual(meeting)
-    expect(await dir.readManifest()).toEqual(manifest)
-    expect(await dir.scanChunks('audio')).toEqual([t.audio.size])
-    expect(await dir.scanChunks('video')).toEqual([t.video.size])
-    expect(await t.parts.pending('parent')).toEqual(['part'])
+    await expect(staged.commit()).rejects.toBeInstanceOf(ContinuationCommitUncertainError)
+    expect(writes).toBe(2)
+    expect(await dir.readManifest()).toBeUndefined()
+    await expect(dir.readManifest({ strict: true })).rejects.toBeInstanceOf(SyntaxError)
+    const restarted = createContinuations(t.store, t.folder, t.events)
+    await expect(restarted.pending('parent')).rejects.toBeInstanceOf(SyntaxError)
+    await expect(restarted.committed!('parent', 'part')).rejects.toBeInstanceOf(SyntaxError)
+    await expect(restarted.join(meeting, 'part', t.options)).rejects.toBeInstanceOf(SyntaxError)
+    expect((await (await t.store.open('part'))?.readManifest())?.continues?.id).toBe('parent')
+    for (const name of ['audio', 'video'] as const) {
+      expect(await dir.scanChunks(name)).toHaveLength(1)
+      expect(await dir.scanChunks(name, `${name}-part`)).toHaveLength(1)
+    }
+    expect(t.events.detached).not.toHaveBeenCalled()
   })
+
+  it.each(['', '{', '{}'])(
+    'rolls back meeting metadata after reading an invalid manifest (%j)',
+    async (invalid) => {
+      const t = await fixture()
+      const { dir, meeting, manifest } = await t.record('parent')
+      await t.record('part')
+      const staged = await t.parts.join(meeting, 'part', t.options)
+      // 模拟 close 抛错后磁盘上留下半截 JSON 或不符合 manifest 结构的 JSON。
+      if (invalid) await writeVerified(dir.handle, 'manifest.json', invalid)
+      let failed = false
+      t.fs.fault = (name) => {
+        if (name === 'manifest.json' && !failed) {
+          failed = true
+          return invalid ? 'throw' : 'empty'
+        }
+      }
+      await expect(staged.commit()).rejects.toBeInstanceOf(ChunkWriteError)
+      expect(await dir.readMeeting()).toEqual(meeting)
+      expect(await dir.readManifest()).toEqual(manifest)
+      expect(await dir.scanChunks('audio')).toEqual([t.audio.size])
+      expect(await dir.scanChunks('video')).toEqual([t.video.size])
+      expect(await dir.scanChunks('audio', 'audio-part')).toEqual([])
+      expect(await dir.scanChunks('video', 'video-part')).toEqual([])
+      expect(await t.parts.pending('parent')).toEqual(['part'])
+    },
+  )
 
   it('logs an unreadable recording and continues scanning the remaining continuations', async () => {
     const t = await fixture()

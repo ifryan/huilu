@@ -47,6 +47,11 @@ export class PipelineError extends Error {
   }
 }
 
+/** 磁盘上的 manifest 可能已经指向新媒体，必须保留待核对的续录段。 */
+export class ContinuationCommitUncertainError extends Error {
+  override name = 'ContinuationCommitUncertainError'
+}
+
 /** 录制在 OPFS 中的内容（由平台层基于 @huilu/recorder 的 RecordingStore 实现） */
 export interface MeetingSource {
   readMeeting(id: string): Promise<Meeting | undefined>
@@ -69,6 +74,24 @@ export interface ResolvedServices {
 }
 
 type Files = Pick<StorageAdapter, 'readFile' | 'writeFile'>
+type DataFolder = Files & Pick<StorageAdapter, 'isReady' | 'isDirectoryEmpty' | 'snapshot'>
+
+interface MeetingOwner {
+  id: string
+  pending?: string
+  markdownComplete?: boolean
+  markdownFingerprint?: string
+  summaryStale?: boolean
+}
+
+interface MeetingInput {
+  meeting: Meeting
+  transcript?: Transcript
+}
+
+function inputFingerprint({ meeting, transcript }: MeetingInput) {
+  return fingerprint({ meeting, transcript })
+}
 
 export interface Continuations {
   pending(meetingId: string): Promise<string[]>
@@ -78,6 +101,7 @@ export interface Continuations {
     partId: string,
     options: {
       folderDir?: string
+      folder?: Pick<StorageAdapter, 'readFile'>
       signal: AbortSignal
       onProgress(p: number): void
     },
@@ -95,7 +119,7 @@ export interface ProcessingDeps {
   /** 中间结果（OPFS，路径以会议 id 开头）：逐字稿、纪要、切片结果。数据文件夹未授权时也不会丢 */
   work: Files
   /** 用户的数据文件夹 */
-  folder: Files & Pick<StorageAdapter, 'isReady' | 'isDirectoryEmpty'>
+  folder: DataFolder
   services(): Promise<ResolvedServices>
   /** 纪要生成后，是否允许用其标题替换尚未提交到数据文件夹的本机会议名称 */
   autoTitle?(meeting: Meeting): boolean
@@ -205,7 +229,11 @@ export class ProcessingQueue {
   #pumping = false
   #kickAgain = false
   #timer?: ReturnType<typeof setTimeout>
-  #current?: { meetingId: string; controller: AbortController; append?: { folderDir?: string } }
+  #current?: {
+    meetingId: string
+    controller: AbortController
+    folder?: DataFolder
+  }
   /** 启动恢复成功完成后才为 true；失败时保持 false，下次 start() / 定时重试会重新恢复 */
   #reconciled = false
   #starting?: Promise<void>
@@ -215,11 +243,24 @@ export class ProcessingQueue {
   #storageFailures = 0
   /** 执行中途因存储失败中断、可能仍被持久化为 running 的任务：下一轮先改回 queued */
   #stranded = new Set<string>()
+  /** 运行期间收到的续录请求，直到确认没有待接段或已重新入队才移除。 */
+  #deferredAppends = new Map<string, string | undefined>()
 
   constructor(private readonly deps: ProcessingDeps) {}
 
   #now() {
     return (this.deps.now ?? Date.now)()
+  }
+
+  // 一轮处理只取一次句柄。首次转写仍可在未选目录时完成，重试时再取当前目录。
+  async #folder(): Promise<DataFolder> {
+    const run = this.#current!
+    if (run.folder) return run.folder
+    const { folder } = this.deps
+    const fixed = (await folder.snapshot?.()) ?? folder
+    if (!(await fixed.isReady())) throw new FolderNotReadyError('prompt')
+    run.folder = fixed
+    return fixed
   }
 
   /**
@@ -275,7 +316,7 @@ export class ProcessingQueue {
 
   /** 是否还有需要离屏文档保持运行的任务 */
   async isBusy(): Promise<boolean> {
-    if (this.#current) return true
+    if (this.#current || this.#deferredAppends.size) return true
     return (await this.deps.jobs.list()).some(isActive)
   }
 
@@ -295,13 +336,13 @@ export class ProcessingQueue {
   async append(meetingId: string, folderDir?: string): Promise<void> {
     if (!this.deps.continuations) throw new Error('Continuations are unavailable')
     if (this.#current?.meetingId === meetingId) {
-      this.#current.append = { folderDir }
+      this.#deferredAppends.set(meetingId, folderDir)
       return
     }
     await withMeetingLock(meetingId, async () => {
       const existing = await this.deps.jobs.get(meetingId)
       if (this.#current?.meetingId === meetingId) {
-        this.#current.append = { folderDir }
+        this.#deferredAppends.set(meetingId, folderDir)
         return
       }
       const now = this.#now()
@@ -434,7 +475,7 @@ export class ProcessingQueue {
       } while (this.#kickAgain)
       this.#storageFailures = 0
     } catch (e) {
-      // 任务存储（IndexedDB）读写失败：没有新的定时器或 kick 时队列会一直停住，
+      // 任务存储读写或续录扫描失败：没有新的定时器或 kick 时队列会一直停住，
       // 按次数退避后重新执行（有上限，不会忙循环）
       this.#storageFailures++
       console.error('[huilu] processing queue failed', e)
@@ -503,11 +544,15 @@ export class ProcessingQueue {
       this.#stranded.add(job.meetingId)
       throw e
     } finally {
-      const request = this.#current.append
       this.#current = undefined
-      if (request && (await this.deps.continuations!.pending(job.meetingId)).length) {
-        await this.append(job.meetingId, request.folderDir)
-      }
+      await this.#flushDeferredAppends()
+    }
+  }
+
+  async #flushDeferredAppends() {
+    for (const [id, folderDir] of this.#deferredAppends) {
+      if ((await this.deps.continuations!.pending(id)).length) await this.append(id, folderDir)
+      this.#deferredAppends.delete(id)
     }
   }
 
@@ -520,6 +565,7 @@ export class ProcessingQueue {
       }
       this.#stranded.delete(meetingId)
     }
+    await this.#flushDeferredAppends()
   }
 
   /** 返回 true 时本轮已经结束（全部另存，或尚未配置转写的本机录音）。 */
@@ -546,6 +592,7 @@ export class ProcessingQueue {
           throw new PipelineError('meetingNotFound')
         const staged = await parts.join(meeting, partId, {
           folderDir: job.folderCommitted ? job.folderDir : undefined,
+          folder: job.folderCommitted ? await this.#folder() : undefined,
           signal,
           onProgress: this.#progress(job, index / pending.length, (index + 1) / pending.length),
         })
@@ -559,6 +606,7 @@ export class ProcessingQueue {
         await staged.commit()
       } catch (error) {
         signal.throwIfAborted()
+        if (error instanceof ContinuationCommitUncertainError) throw error
         if (error instanceof FolderNotReadyError || (job.folderCommitted && permissionError(error)))
           throw error
         // 未切换的段可以安全另存。已切换后的清理、回写失败只能重试，不能再生成一份。
@@ -598,7 +646,7 @@ export class ProcessingQueue {
   }
 
   async #original(job: ProcessingJob) {
-    if (job.folderCommitted) return this.#authoritative(job, true)
+    if (job.folderCommitted) return this.#authoritative(job, await this.#folder(), true)
     const meeting = await this.deps.source.readMeeting(job.meetingId)
     const file = await this.deps.work.readFile(WORK.transcript(job.meetingId))
     // 续录时，已有的原文损坏不能当作从未转写，否则会按整场再次收费。
@@ -612,10 +660,11 @@ export class ProcessingQueue {
     const local = await this.deps.source.readMeeting(id)
     if (!local) throw new PipelineError('meetingNotFound')
     if (job.folderCommitted) {
-      const { meeting } = await this.#authoritative(job, true)
+      const folder = await this.#folder()
+      const { meeting } = await this.#authoritative(job, folder, true)
       const dir = job.folderDir!
-      await this.#writeMedia(job, dir, await this.deps.source.readMedia(id))
-      await this.deps.folder.writeFile(
+      await this.#writeMedia(folder, job, dir, await this.deps.source.readMedia(id))
+      await folder.writeFile(
         `${dir}/meeting.json`,
         toJson({
           ...meeting,
@@ -650,7 +699,8 @@ export class ProcessingQueue {
       const audio = await this.deps.source.readAudio(id)
       if (!audio) throw new PipelineError('noAudio')
       const service = (await this.deps.services()).transcription
-      const from = sliceStartMs(fromMs, service.ok && service.provider.capabilities.diarization)
+      const diarization = service.ok && service.provider.capabilities.diarization
+      const from = sliceStartMs(fromMs, diarization)
       const { blob, startMs } = await this.deps.continuations!.sliceAudio(audio.blob, from)
       try {
         const transcript = await this.#transcribe(
@@ -662,7 +712,14 @@ export class ProcessingQueue {
           service,
           Math.max(0, fromMs - startMs),
         )
-        const merged = mergeContinuation(meeting, original, transcript, fromMs, startMs)
+        const merged = mergeContinuation(
+          meeting,
+          original,
+          transcript,
+          fromMs,
+          startMs,
+          diarization,
+        )
         // 保存已经对齐的新增段。写过发言人表后重试，不能把刚分配的编号又当成冲突。
         addition = { ...merged, segments: merged.segments.filter((s) => s.startMs >= fromMs) }
       } catch (error) {
@@ -694,14 +751,21 @@ export class ProcessingQueue {
     await this.deps.source.writeMeeting(id, updated)
     if (job.folderCommitted) {
       await withMeetingLock(id, async () => {
-        const current = await this.#authoritative(job)
+        const folder = await this.#folder()
+        const current = await this.#authoritative(job, folder)
         if (
-          (await fingerprint(current)) !== (await fingerprint({ meeting, transcript: original }))
+          (await inputFingerprint(current)) !==
+          (await inputFingerprint({ meeting, transcript: original }))
         ) {
           throw new PipelineError('sourceDataUnavailable')
         }
-        await this.deps.folder.writeFile(`${job.folderDir}/transcript.json`, content)
-        await this.deps.folder.writeFile(`${job.folderDir}/meeting.json`, toJson(updated))
+        // 先让其他宿主停止使用旧纪要，再发布新逐字稿。保留 Markdown 指纹供补写时核对。
+        await folder.writeFile(
+          `${job.folderDir}/.huilu-owner.json`,
+          toJson({ ...current.owner, summaryStale: true }),
+        )
+        await folder.writeFile(`${job.folderDir}/transcript.json`, content)
+        await folder.writeFile(`${job.folderDir}/meeting.json`, toJson(updated))
       })
     }
     job.append!.transcribed = true
@@ -724,10 +788,10 @@ export class ProcessingQueue {
 
     // 完成目录中的用户修改是权威来源。合并关系只用于纪要，不写回原始逐字稿。
     let meeting: Meeting = local
-    let authoritative: { meeting: Meeting; transcript?: Transcript } | undefined
+    let authoritative: (MeetingInput & { owner?: MeetingOwner }) | undefined
     if (job.folderCommitted) {
       await this.#step(job, job.append && !job.append.transcribed ? 'transcribe' : 'summarize')
-      authoritative = await this.#authoritative(job)
+      authoritative = await this.#authoritative(job, await this.#folder())
       meeting = authoritative.meeting
     }
     let raw = authoritative
@@ -749,14 +813,19 @@ export class ProcessingQueue {
         raw = updated.transcript
         if (authoritative) authoritative = updated
       } else {
-        // 本段没有新发言，但上一段可能已经转写、还在等用户配置大模型。
-        // 这时仍要按全文补纪要，不能让磁盘上更早的纪要重新生效。
+        // 静音不会撤销上一段的待处理状态。明确跳过的纪要仍等用户补生成。
         if (job.checkpoints.transcriptPart && job.summary?.state === 'skipped') {
           job.append.transcribed = true
-        } else delete job.append
-        noSpeech = true
+          noSpeech = true
+        } else if (raw.segments.length && (!job.summary || authoritative?.owner?.summaryStale)) {
+          // 首次转写后的纪要也可能失败，已生成的纪要也可能尚未写入共享目录。
+          job.append.transcribed = true
+        } else {
+          delete job.append
+          noSpeech = true
+        }
         // 只有接缝标记和时长变了，保留原来的逐字稿和纪要（包括手工编辑）。
-        if (job.folderCommitted) return this.#complete(job)
+        if (noSpeech && job.folderCommitted) return this.#complete(job)
       }
     }
     const rawTranscript = raw
@@ -773,12 +842,25 @@ export class ProcessingQueue {
     // 2. 纪要（大模型未配置时跳过，只保存逐字稿；配置后可再次处理补上纪要）
     let summary = await readJson(this.deps.work, WORK.summary(id), (v) => Summary.parse(v))
     if (job.append) {
-      if (job.checkpoints.summaryInput !== summaryInput) summary = undefined
+      if (summary && job.checkpoints.summaryInput !== summaryInput) {
+        // 提示词包含时长。静音续录前已生成的纪要仅在其余输入完全一致时可直接补写。
+        if (
+          job.summary?.state === 'done' &&
+          authoritative?.owner?.summaryStale &&
+          job.checkpoints.summaryInput ===
+            (await summaryInputFor({ ...meeting, durationMs: job.append.fromMs }))
+        )
+          job.checkpoints.summaryInput = summaryInput
+        else summary = undefined
+      }
     } else if (authoritative) {
       // 已提交的纪要保留；失败补写留下的 OPFS 纪要仅在输入未变时复用。
-      const saved = meeting.providers?.llm
-        ? await readJson(this.deps.folder, `${job.folderDir}/summary.json`, (v) => Summary.parse(v))
-        : undefined
+      const saved =
+        meeting.providers?.llm && !authoritative.owner?.summaryStale
+          ? await readJson(await this.#folder(), `${job.folderDir}/summary.json`, (v) =>
+              Summary.parse(v),
+            )
+          : undefined
       summary = saved ?? (job.checkpoints.summaryInput === summaryInput ? summary : undefined)
     }
     if (summary) {
@@ -809,7 +891,6 @@ export class ProcessingQueue {
 
     // 3. 写入数据文件夹
     await this.#step(job, 'write')
-    if (!(await this.deps.folder.isReady())) throw new FolderNotReadyError('prompt')
     const done: Meeting = {
       ...meeting,
       status: 'ready',
@@ -821,13 +902,14 @@ export class ProcessingQueue {
       },
     }
     await withMeetingLock(id, async () => {
+      const folder = await this.#folder()
       if (authoritative) {
-        const current = await this.#authoritative(job)
-        if ((await fingerprint(current)) !== (await fingerprint(authoritative))) {
+        const current = await this.#authoritative(job, folder)
+        if ((await inputFingerprint(current)) !== (await inputFingerprint(authoritative))) {
           throw new PipelineError('sourceDataUnavailable')
         }
       }
-      await this.#write(job, done, rawTranscript, summary, locale)
+      await this.#write(folder, job, done, rawTranscript, summary, locale)
     })
     await this.deps.source.writeMeeting(id, done)
     if (summary) delete job.append
@@ -845,25 +927,16 @@ export class ProcessingQueue {
 
   async #authoritative(
     job: ProcessingJob,
+    folder: DataFolder,
     merging = false,
-  ): Promise<{ meeting: Meeting; transcript?: Transcript }> {
-    const folder = this.deps.folder
-    if (!(await folder.isReady())) throw new FolderNotReadyError('prompt')
+  ): Promise<MeetingInput & { owner: MeetingOwner }> {
     if (!job.folderDir) throw new PipelineError('sourceDataUnavailable')
     const meeting = await readJson(folder, `${job.folderDir}/meeting.json`, (v) =>
       merging ? migrateMeeting(v) : Meeting.parse(v),
     )
     const transcript = await readJson(folder, `${job.folderDir}/transcript.json`, parseTranscript)
-    const owner = await folder.readFile(`${job.folderDir}/.huilu-owner.json`)
-    let owned = true
-    if (owner) {
-      try {
-        owned = JSON.parse(await owner.text()).id === job.meetingId
-      } catch {
-        owned = false
-      }
-    }
-    if (!owned || !meeting || meeting.id !== job.meetingId || meeting.status !== 'ready') {
+    const owner = await this.#owner(folder, job.folderDir, job.meetingId)
+    if (!meeting || meeting.id !== job.meetingId || meeting.status !== 'ready') {
       throw new PipelineError('sourceDataUnavailable')
     }
     if (!transcript) {
@@ -874,7 +947,20 @@ export class ProcessingQueue {
         throw new PipelineError('sourceDataUnavailable')
       }
     }
-    return { meeting, transcript }
+    return { meeting, transcript, owner }
+  }
+
+  async #owner(folder: DataFolder, dir: string, id: string): Promise<MeetingOwner> {
+    const file = await folder.readFile(`${dir}/.huilu-owner.json`)
+    if (!file) return { id }
+    const text = await file.text()
+    try {
+      const owner = JSON.parse(text) as MeetingOwner
+      if (owner?.id === id) return owner
+    } catch {
+      // 损坏的归属记录不能视作可接管的旧版目录。
+    }
+    throw new PipelineError('sourceDataUnavailable')
   }
 
   async #transcribe(
@@ -1033,7 +1119,7 @@ export class ProcessingQueue {
   }
 
   /** Verify ownership on every write, including after the user changes folders. */
-  async #folderDir(job: ProcessingJob, meeting: Meeting): Promise<string> {
+  async #folderDir(folder: DataFolder, job: ProcessingJob, meeting: Meeting): Promise<string> {
     const base = meetingFolderName(meeting)
     const candidates = [
       ...(job.folderDir ? [job.folderDir] : []),
@@ -1043,7 +1129,7 @@ export class ProcessingQueue {
     // 视为别人的内容，换下一个后缀；权限 / IO 等其他错误照常抛出
     const probe = async (path: string): Promise<Blob | undefined | typeof OCCUPIED> => {
       try {
-        return await this.deps.folder.readFile(path)
+        return await folder.readFile(path)
       } catch (e) {
         if (isTypeMismatch(e)) return OCCUPIED
         throw e
@@ -1065,12 +1151,12 @@ export class ProcessingQueue {
       if (reservation && !(await ownedByMeeting(reservation))) continue
       if (!metadata && !reservation) {
         // 必须枚举目录：任意文件名、其他媒体后缀和空子目录都属于已有内容。
-        if (!(await this.deps.folder.isDirectoryEmpty(dir))) continue
+        if (!(await folder.isDirectoryEmpty(dir))) continue
       }
       // Reserve before writing artifacts: another job must not adopt this
       // directory if writing fails before the final meeting.json commit.
       if (!reservation) {
-        await this.deps.folder.writeFile(`${dir}/.huilu-owner.json`, toJson({ id: meeting.id }))
+        await folder.writeFile(`${dir}/.huilu-owner.json`, toJson({ id: meeting.id }))
       }
       job.folderDir = dir
       await this.#save(job)
@@ -1080,6 +1166,7 @@ export class ProcessingQueue {
   }
 
   async #writeMedia(
+    folder: DataFolder,
     job: ProcessingJob,
     dir: string,
     media: Awaited<ReturnType<MeetingSource['readMedia']>>,
@@ -1088,10 +1175,10 @@ export class ProcessingQueue {
     let written = 0
     for (const { name, blob } of media) {
       const path = `${dir}/${name}`
-      const existing = await this.deps.folder.readFile(path)
+      const existing = await folder.readFile(path)
       // 其他设备可能已续录。普通补处理只有在文件缺失时才能使用本机副本。
       if (!existing || ((!job.folderCommitted || job.merge) && existing.size !== blob.size)) {
-        await this.deps.folder.writeFile(path, blob)
+        await folder.writeFile(path, blob)
       }
       written += blob.size
       if (job.step === 'write') this.#progress(job, 0, 0.9)(written / total)
@@ -1104,23 +1191,19 @@ export class ProcessingQueue {
    * （数据文件夹是唯一的真实数据，用户以后在结果页的修改不能被重新处理冲掉）
    */
   async #write(
+    folder: DataFolder,
     job: ProcessingJob,
     meeting: Meeting,
     transcript: Transcript,
     summary: Summary | undefined,
     locale: string,
   ): Promise<void> {
-    const folder = this.deps.folder
     const media = await this.deps.source.readMedia(job.meetingId)
-    const dir = await this.#folderDir(job, meeting)
+    const dir = await this.#folderDir(folder, job, meeting)
     const existing = await readJson(folder, `${dir}/meeting.json`, (v) => Meeting.parse(v))
     const ownerPath = `${dir}/.huilu-owner.json`
-    const owner = (await readJson(folder, ownerPath, (v) => v)) as {
-      id: string
-      pending?: string
-      markdownComplete?: boolean
-      markdownFingerprint?: string
-    }
+    const owner = await this.#owner(folder, dir, meeting.id)
+    const pendingMarkdown = owner.pending === 'summary.md'
     const writeVerified = async (name: string, content: string) => {
       // 先持久化意图，避免已完成会议补纪要失败后把半截 Markdown 当成用户编辑。
       owner.pending = name
@@ -1130,50 +1213,50 @@ export class ProcessingQueue {
         throw new PipelineError('writeFailed', true, `incomplete ${name}`)
       }
       delete owner.pending
+      if (name === 'summary.json') delete owner.summaryStale
       if (name === 'summary.md') {
         owner.markdownComplete = true
         owner.markdownFingerprint = await fingerprint(content)
       }
       await folder.writeFile(ownerPath, toJson(owner))
     }
-    await this.#writeMedia(job, dir, media)
+    await this.#writeMedia(folder, job, dir, media)
     // 已提交的续录在转写结束时就写过原始逐字稿，补生成纪要无需再写一遍。
     if (
       (job.append && !job.folderCommitted) ||
       owner.pending === 'transcript.json' ||
       !(await readJson(folder, `${dir}/transcript.json`, (v) => Transcript.parse(v)))
     ) {
+      if (job.append) owner.summaryStale = true
       await writeVerified('transcript.json', toJson(transcript))
     }
     if (summary) {
+      const replace =
+        !!job.append || owner.summaryStale || (job.folderCommitted && !existing?.providers?.llm)
       const saved =
-        job.append ||
-        owner.pending === 'summary.json' ||
-        (job.folderCommitted && !existing?.providers?.llm)
+        replace || owner.pending === 'summary.json'
           ? undefined
           : await readJson(folder, `${dir}/summary.json`, (v) => Summary.parse(v))
       if (!saved) await writeVerified('summary.json', toJson(summary))
       const markdown = await (await folder.readFile(`${dir}/summary.md`))?.text()
       const committed =
-        !(job.folderCommitted && !existing?.providers?.llm) &&
-        (owner.markdownComplete || (existing?.status === 'ready' && existing.providers?.llm))
-      if (
-        job.append &&
-        markdown !== undefined &&
-        owner.pending !== 'summary.md' &&
-        owner.markdownFingerprint !== (await fingerprint(markdown))
-      ) {
-        // 老版本没有写入指纹，按用户改过的文件保留。现有备份也不能覆盖。
-        for (let n = 1; ; n++) {
-          const path = `${dir}/summary.previous${n === 1 ? '' : '.' + n}.md`
-          if (await folder.readFile(path)) continue
-          await folder.writeFile(path, markdown)
-          if ((await (await folder.readFile(path))?.text()) !== markdown)
-            throw new PipelineError('writeFailed', true)
-          break
+        owner.markdownComplete || (existing?.status === 'ready' && existing.providers?.llm)
+      if (replace || pendingMarkdown || !markdown?.trim() || !committed) {
+        if (
+          markdown?.trim() &&
+          !pendingMarkdown &&
+          owner.markdownFingerprint !== (await fingerprint(markdown))
+        ) {
+          // 其他宿主补生成纪要时也要保留手改内容。旧版缺指纹时同样备份，已有备份不能覆盖。
+          for (let n = 1; ; n++) {
+            const path = `${dir}/summary.previous${n === 1 ? '' : '.' + n}.md`
+            if (await folder.readFile(path)) continue
+            await folder.writeFile(path, markdown)
+            if ((await (await folder.readFile(path))?.text()) !== markdown)
+              throw new PipelineError('writeFailed', true)
+            break
+          }
         }
-      }
-      if (job.append || owner.pending === 'summary.md' || !markdown?.trim() || !committed) {
         await writeVerified(
           'summary.md',
           renderSummaryMarkdown(meeting, saved ?? summary, meeting.speakers, locale),
@@ -1227,7 +1310,9 @@ export class ProcessingQueue {
     }
     let error: JobError
     let retryAfterMs: number | undefined
-    if (e instanceof ProviderError) {
+    if (e instanceof ContinuationCommitUncertainError) {
+      error = { step, code: 'writeFailed', detail: e.message, retryable: false }
+    } else if (e instanceof ProviderError) {
       error = { step, code: e.code, detail: e.detail, retryable: isRetryable(e.code) }
       retryAfterMs = e.retryAfterMs
     } else if (e instanceof PipelineError) {
@@ -1266,7 +1351,7 @@ export class ProcessingQueue {
     job.nextAttemptAt = undefined
     job.finishedAt = this.#now()
     const meeting = await this.deps.source.readMeeting(job.meetingId).catch(() => undefined)
-    if (meeting && meeting.status === 'processing') {
+    if (meeting && meeting.status === 'processing' && !job.merge?.partId) {
       await this.deps.source
         .writeMeeting(job.meetingId, { ...meeting, status: 'failed' })
         .catch(() => {})

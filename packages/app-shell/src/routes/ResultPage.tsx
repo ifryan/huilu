@@ -93,6 +93,7 @@ export function ResultPage({
             recording={doc.local}
             job={job}
             readiness={readiness}
+            summaryStale={doc.summaryStale}
             archived={doc.meeting.archived}
           />
         ) : null

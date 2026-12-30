@@ -26,11 +26,13 @@ export function ProcessingStatus({
   recording,
   job,
   readiness,
+  summaryStale,
   archived = false,
 }: {
   recording: LocalRecording
   job: ProcessingJob | undefined
   readiness: ProcessingReadiness | undefined
+  summaryStale?: boolean
   archived?: boolean
 }) {
   const { t } = useTranslation()
@@ -40,7 +42,7 @@ export function ProcessingStatus({
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string>()
 
-  const view = processingView(recording, job, readiness)
+  const view = processingView(recording, job, readiness, summaryStale)
   if (view.kind === 'none') return null
 
   const refresh = () =>

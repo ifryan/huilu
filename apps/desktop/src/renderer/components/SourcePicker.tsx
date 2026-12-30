@@ -5,7 +5,8 @@ import { useEffect, useRef, useState } from 'react'
 import { SwitchRow } from '@/components/recording/Switch'
 import { useDesktopPrefs, useStatus } from '@/lib/desktop'
 import { desktopErrorText } from '@/lib/errors'
-import type { CaptureSource, Continuation, PickerMode } from '../../shared/recording'
+import type { SwitchSourceRequest } from '../../shared/ipc'
+import type { CaptureSource, Continuation, PickerMode, StartRequest } from '../../shared/recording'
 import type { CaptureTarget, DesktopPrefs, VideoTarget } from '../../shared/settings'
 import { SourceIcon } from './SourceIcon'
 
@@ -68,6 +69,7 @@ export function SourcePicker({
   const switching = mode === 'switch'
   const prefs = useDesktopPrefs()
   const active = useStatus((status) => status.target)
+  const sessionId = useStatus((status) => status.session?.id)
   const [choice, setChoice] = useState<CaptureTarget>(
     switching
       ? active
@@ -84,13 +86,18 @@ export function SourcePicker({
   const update = useMutation({
     mutationFn: (patch: Partial<DesktopPrefs>) => window.huilu.invoke('desktop.patch', patch),
   })
+  const request = !switching
+    ? { target: choice, continuing }
+    : sessionId && choice.kind !== 'audio'
+      ? { target: choice, sessionId }
+      : undefined
   const submit = useMutation({
-    mutationFn: () =>
-      switching && choice.kind !== 'audio'
-        ? window.huilu.invoke('recorder.switchSource', choice)
-        : window.huilu.invoke('recorder.start', { target: choice, continuing }),
-    onSuccess: (next) => {
-      if (switching ? !next.error : next.state !== 'idle' || next.error) close()
+    mutationFn: (input: StartRequest | SwitchSourceRequest) =>
+      'sessionId' in input
+        ? window.huilu.invoke('recorder.switchSource', input)
+        : window.huilu.invoke('recorder.start', input),
+    onSuccess: (next, input) => {
+      if ('sessionId' in input ? !next.error : next.state !== 'idle' || next.error) close()
     },
   })
 
@@ -125,7 +132,10 @@ export function SourcePicker({
     <dialog
       ref={dialog}
       aria-labelledby="capture-title"
-      onCancel={close}
+      onCancel={(event) => {
+        if (busy) event.preventDefault()
+        else close()
+      }}
       className="bg-surface text-foreground shadow-float m-auto max-h-[calc(100vh-56px)] w-[720px] overflow-hidden rounded-3xl p-0"
     >
       <div className="flex max-h-[calc(100vh-56px)] flex-col">
@@ -151,6 +161,7 @@ export function SourcePicker({
             size="icon"
             title={t('desktop.close')}
             aria-label={t('desktop.close')}
+            disabled={busy}
             onClick={close}
           >
             <X aria-hidden="true" />
@@ -249,16 +260,8 @@ export function SourcePicker({
           )}
           <Button
             className="ml-auto"
-            disabled={
-              !!(
-                busy ||
-                noAudio ||
-                noVideo ||
-                update.error ||
-                (switching && choice.kind === 'audio')
-              )
-            }
-            onClick={() => submit.mutate()}
+            disabled={busy || noAudio || noVideo || !!update.error || !request}
+            onClick={() => request && submit.mutate(request)}
           >
             {t(
               switching
