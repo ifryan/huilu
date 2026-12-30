@@ -47,7 +47,9 @@ export function normalizeSummary(
   const known = new Set(speakers.map((s) => s.id))
   const max = Math.max(0, durationMs)
   const text = (s: string) => s.trim()
+  const title = summary.title?.trim()
   return {
+    ...(title ? { title } : {}),
     keywords: [...new Set(summary.keywords.map(text).filter(Boolean))],
     overview: text(summary.overview),
     chapters: summary.chapters

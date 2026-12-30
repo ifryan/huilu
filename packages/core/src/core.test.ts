@@ -111,6 +111,15 @@ describe('SummaryTemplate', () => {
     expect(() => registries.summaryTemplate.register(generalSummaryTemplate)).toThrow(/已注册/)
   })
 
+  it('requests a short title in both languages and accepts summaries with or without it', () => {
+    const { outputSchema, systemPrompt } = generalSummaryTemplate
+    expect(systemPrompt('zh-CN')).toMatch(/title.*20 个字/)
+    expect(systemPrompt('en')).toMatch(/title.*10 words/)
+    expect(outputSchema.parse(summary)).not.toHaveProperty('title')
+    expect(outputSchema.parse({ ...summary, title: '登录页评审' }).title).toBe('登录页评审')
+    expect(() => outputSchema.parse({ ...summary, title: 123 })).toThrow()
+  })
+
   it('supports templates with a different output structure', async () => {
     const decisions = defineSummaryTemplate({
       id: 'decisions',

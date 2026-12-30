@@ -16,6 +16,7 @@ import {
   previewTrack,
   pickMimeType,
   writeVerified,
+  type ChunkWrite,
   type RecordingOptions,
 } from './index'
 import { FakeClock, FakeMedia, MemoryFs, flush } from './test-helpers'
@@ -110,6 +111,36 @@ describe('RecorderController', () => {
     return { video: video!, audio: audio! }
   }
 
+  it('persists the continuation through stop and reads the switched track directory', async () => {
+    const continues = { id: 'parent', folderDir: 'old' }
+    await controller.start(options({ id: 'part', continues }))
+    const dir = (await store.open('part'))!
+    expect((await dir.readManifest())?.continues).toEqual(continues)
+    await controller.stop()
+    expect(finished[0]).toMatchObject({ continues })
+    const manifest = (await dir.readManifest())!
+    const audio = manifest.tracks.audio!
+    const write = async (stream: WritableStream<ChunkWrite>) => {
+      const writer = stream.getWriter()
+      await writer.write({ type: 'write', position: 0, data: new Uint8Array([1, 2, 3]) })
+      await writer.write({ type: 'write', position: 1, data: new Uint8Array([9]) })
+      await writer.close()
+    }
+    await dir.writeStream('joined', write)
+    expect(await dir.scanChunks('audio', 'joined')).toEqual([3])
+    manifest.tracks.audio = { ...audio, dir: 'joined', chunks: 1, sizes: [3], bytes: 3 }
+    await dir.writeManifest(manifest)
+    const [local] = await listLocalRecordings(store)
+    expect(local?.continues).toBe(continues.id)
+    const bytes = await (
+      await dir.readTrack('audio', 1, audio.mimeType, local?.tracks.audio?.dir)
+    ).arrayBuffer()
+    expect([...new Uint8Array(bytes)]).toEqual([1, 9, 3])
+    fs.fault = () => 'empty'
+    await expect(dir.writeStream('broken', write)).rejects.toBeInstanceOf(ChunkWriteError)
+    expect((await dir.readManifest())?.tracks.audio?.dir).toBe('joined')
+  })
+
   it('records video + transcript audio in 5s chunks and writes meeting.json on stop', async () => {
     const status = await controller.start(options({ id: 'rec1' }))
     expect(status.state).toBe('recording')
@@ -167,6 +198,37 @@ describe('RecorderController', () => {
     expect(meeting.mode).toBe('audio')
     expect(meeting.videoSource).toBeUndefined()
     expect(meeting.media?.video).toBeUndefined()
+  })
+
+  it('keeps both recorders idle during warm-up and excludes it from the session and the manifest', async () => {
+    const capture = media.capture.bind(media)
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    media.capture = async (request) => ({ ...(await capture(request)), ready: () => pending })
+    const starting = controller.start(options({ id: 'warm' }))
+    await flush()
+    clock.advance(750)
+    expect(controller.status()).toMatchObject({
+      state: 'starting',
+      session: { state: 'starting', startedAt: undefined, elapsedMs: 0 },
+    })
+    expect(media.recorders.map((r) => r.state)).toEqual(['inactive', 'inactive'])
+    const startedAt = clock.now()
+    release()
+    expect((await starting).session).toMatchObject({ state: 'recording', startedAt, elapsedMs: 0 })
+    expect(media.recorders.map((r) => r.state)).toEqual(['recording', 'recording'])
+    await flush()
+    const dir = (await store.open('warm'))!
+    expect(await dir.readManifest()).toMatchObject({ startedAt, activeMs: 0 })
+    clock.advance(1000)
+    controller.pause()
+    clock.advance(5000)
+    controller.resume()
+    clock.advance(400)
+    expect((await controller.stop()).lastResult?.durationMs).toBe(1400)
+    expect(await dir.readManifest()).toMatchObject({ startedAt, activeMs: 1400 })
   })
 
   it('rejects a concurrent start while the first one is still starting', async () => {

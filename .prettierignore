@@ -3,6 +3,7 @@ LICENSE
 **/.output
 **/.wxt
 **/dist
+**/release
 **/*.gen.ts
 spikes/package-lock.json
 spikes/extension/vendor

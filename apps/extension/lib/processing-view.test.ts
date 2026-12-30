@@ -100,6 +100,19 @@ describe('processingView', () => {
     expect(errorKey('quotaExceeded')).toBe('providers.error.quotaExceeded')
   })
 
+  it('offers to regenerate a shared stale summary even when this host finished its own job', () => {
+    const done = job({ state: 'done', folderDir: 'd', summary: { state: 'done' } })
+    expect(processingView(recording, done, ready, true)).toMatchObject({
+      kind: 'done',
+      canSummarize: true,
+    })
+    expect(processingView(recording, done, { ...ready, llm: false }, true)).toMatchObject({
+      canSummarize: false,
+    })
+    expect(processingView(recording, done, undefined, true)).toMatchObject({ canSummarize: false })
+    expect(processingView(recording, done, ready)).toMatchObject({ canSummarize: false })
+  })
+
   it('offers the summary later when it was skipped for configuration reasons', () => {
     const done = (reason: (typeof SUMMARY_SKIP_REASONS)[number]) =>
       job({ state: 'done', folderDir: 'd', summary: { state: 'skipped', reason } })

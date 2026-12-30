@@ -22,7 +22,8 @@ recordings/<id>/
 └── audio/000001.part …
 ```
 
-- 分片按编号顺序直接拼接即为完整文件：`RecordingDir.readTrack(track, manifest.tracks[track].chunks, mimeType)`
+- 同一次录制的分片按编号顺序拼接成完整文件。读取时传入轨道清单中的目录名，调用 `RecordingDir.readTrack(track, info.chunks, mimeType, info.dir)`。缺省目录与轨道同名。
+- 桌面续录先写成独立录制，`continues` 指向原会议。拼接后用 `writeStream` 在新目录写一个分片，回读大小并检查媒体，最后通过原会议的 manifest 切换目录。`parts` 保存已接入的段及其起点。
 - 视频拼接结果是分片 MP4（`mvhd.duration = 0`），Chrome / ffmpeg 可正常播放拖动；写入用户文件夹前应由处理管线用 mediabunny 转封装为普通 MP4（ADR 0004 第 3 节）。WebM 音频同样没有时长头
 - `manifest.state`：`recording` / `paused` 表示录制中；离屏文档不在录制它却看到这两种状态，说明被意外中断，可通过 `RecorderController.recover()` 以磁盘上的连续分片为准收尾。`stopped` 表示已收尾、等待处理
 

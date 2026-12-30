@@ -1,0 +1,31 @@
+appId: app.huilu.desktop
+productName: HuiLu
+directories:
+  output: release
+files:
+  - dist/**/*
+  - resources/*.png
+  - package.json
+  - '!node_modules/**'
+icon: ../../assets/logo/png/icon-1024.png
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  onlyLoadAppFromAsar: true
+mac:
+  category: public.app-category.productivity
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+    - target: zip
+      arch: [arm64, x64]
+  identity: '-'
+  notarize: false
+  entitlements: resources/entitlements.mac.plist
+  entitlementsInherit: resources/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: 会录需要使用麦克风录下你说的话。
+    NSAudioCaptureUsageDescription: 会录需要录制电脑播放的声音，才能录到会议里其他人的发言。
+win:
+  target: nsis
